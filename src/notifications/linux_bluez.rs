@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use zbus::export::futures_util::StreamExt;
 use zbus::fdo::{ManagedObjects, ObjectManagerProxy, PropertiesProxy};
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{interface, Connection};
 
 const ADV_OBJECT_PATH: &str = "/id/web/projectar/iphone_mirror/adv0";
@@ -203,6 +203,23 @@ async fn run_bluez_ancs_loop(event_tx: mpsc::UnboundedSender<BluezAncsEvent>) ->
     }
 }
 
+async fn start_notify_idempotent(conn: &Connection, char_path: &str) -> Result<()> {
+    match conn
+        .call_method(
+            Some("org.bluez"),
+            char_path,
+            Some("org.bluez.GattCharacteristic1"),
+            "StartNotify",
+            &(),
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(err) if err.to_string().contains("Already notifying") => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 async fn run_connected_ancs_session(
     conn: &Connection,
     ep: &AncsDeviceEndpoints,
@@ -229,30 +246,15 @@ async fn run_connected_ancs_session(
     let mut dev_stream = dev_props.receive_properties_changed().await?;
 
     // Apple ANCS spec: subscribe Data Source first, then Notification Source.
-    conn.call_method(
-        Some("org.bluez"),
-        ep.data_source_path.as_str(),
-        Some("org.bluez.GattCharacteristic1"),
-        "StartNotify",
-        &(),
-    )
-    .await
-    .context(
-        "Failed to StartNotify on ANCS Data Source (check iPhone Share System Notifications)",
-    )?;
+    start_notify_idempotent(conn, ep.data_source_path.as_str())
+        .await
+        .context(
+            "Failed to StartNotify on ANCS Data Source (check iPhone Share System Notifications)",
+        )?;
 
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    if let Err(err) = conn
-        .call_method(
-            Some("org.bluez"),
-            ep.notif_source_path.as_str(),
-            Some("org.bluez.GattCharacteristic1"),
-            "StartNotify",
-            &(),
-        )
-        .await
-    {
+    if let Err(err) = start_notify_idempotent(conn, ep.notif_source_path.as_str()).await {
         let _ = conn
             .call_method(
                 Some("org.bluez"),
@@ -509,6 +511,7 @@ fn list_bonded_devices() -> Vec<String> {
 mod tests {
     use super::*;
     use zbus::names::OwnedInterfaceName;
+    use zbus::zvariant::OwnedObjectPath;
 
     #[test]
     fn parses_bluetoothctl_powered_output() {

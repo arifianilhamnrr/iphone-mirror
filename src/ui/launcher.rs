@@ -3286,8 +3286,10 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                 self.request_redraw();
             }
             LauncherEvent::BluezStatusUpdated(detail) => {
-                self.bluez_status = detail;
-                self.request_redraw();
+                if !self.bluez_status.starts_with("ANCS active:") {
+                    self.bluez_status = detail;
+                    self.request_redraw();
+                }
             }
             LauncherEvent::BluezAncs(ev) => {
                 let now = std::time::Instant::now();
