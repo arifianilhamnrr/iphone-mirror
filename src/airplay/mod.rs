@@ -14,7 +14,7 @@ use anyhow::Result;
 use tokio::sync::{mpsc, watch};
 
 use crate::airplay::bonjour::BonjourRegistration;
-use crate::airplay::rtsp::{AirPlayCallbacks, RtspServer};
+use crate::airplay::rtsp::{airplay_fps_from_env, AirPlayCallbacks, AirPlayResolution, RtspServer};
 use crate::audio::ring_buffer::PcmRing;
 use crate::codec::decoder::DecodedFrame;
 use crate::input::coordinate_mapper::DisplayRotation;
@@ -29,6 +29,27 @@ pub struct AirPlayReceiver {
 impl AirPlayReceiver {
     pub async fn start(
         receiver_name: String,
+        frame_tx: mpsc::Sender<DecodedFrame>,
+        frame_count: Arc<AtomicU64>,
+        audio_ring: Arc<PcmRing>,
+        orientation_cb: Arc<dyn Fn(DisplayRotation) + Send + Sync>,
+    ) -> Result<Self> {
+        Self::start_with_config(
+            receiver_name,
+            AirPlayResolution::from_env(),
+            airplay_fps_from_env(),
+            frame_tx,
+            frame_count,
+            audio_ring,
+            orientation_cb,
+        )
+        .await
+    }
+
+    pub async fn start_with_config(
+        receiver_name: String,
+        resolution: AirPlayResolution,
+        max_fps: u64,
         frame_tx: mpsc::Sender<DecodedFrame>,
         frame_count: Arc<AtomicU64>,
         audio_ring: Arc<PcmRing>,
@@ -49,6 +70,8 @@ impl AirPlayReceiver {
             orientation_cb,
             receiver_name: receiver_name.clone(),
             device_id,
+            resolution,
+            max_fps: max_fps.clamp(15, 60),
         });
 
         tokio::spawn(async move {

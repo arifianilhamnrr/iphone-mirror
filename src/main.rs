@@ -413,6 +413,12 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                     renderer.resize(size.width, size.height);
                 }
             }
+            winit::event::WindowEvent::ScaleFactorChanged { .. } => {
+                if let (Some(window), Some(renderer)) = (&self.window, &self.renderer) {
+                    let size = window.inner_size();
+                    renderer.resize(size.width, size.height);
+                }
+            }
             winit::event::WindowEvent::RedrawRequested => {
                 if self.frame_count == 0 {
                     if let (Some(window), Some(renderer)) = (&self.window, &self.renderer) {

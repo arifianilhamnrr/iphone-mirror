@@ -2,6 +2,7 @@
 //! `/pair-verify`, `/fp-setup`, `SETUP`, `RECORD`, `GET_PARAMETER`, `SET_PARAMETER`,
 //! `POST /feedback`, `FLUSH`, `OPTIONS`, `TEARDOWN`).
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::net::SocketAddr;
@@ -26,6 +27,60 @@ use crate::audio::ring_buffer::PcmRing;
 use crate::codec::decoder::DecodedFrame;
 use crate::input::coordinate_mapper::DisplayRotation;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AirPlayResolution {
+    R720p,
+    #[default]
+    R1080p,
+    R1440p,
+    R2160p,
+}
+
+impl AirPlayResolution {
+    pub fn from_str_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "720p" | "hd" | "r720p" => Self::R720p,
+            "1440p" | "qhd" | "r1440p" => Self::R1440p,
+            "2160p" | "4k" | "uhd" | "r2160p" => Self::R2160p,
+            _ => Self::R1080p,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        std::env::var("IPHONE_MIRROR_AIRPLAY_RESOLUTION")
+            .ok()
+            .as_deref()
+            .map(Self::from_str_id)
+            .unwrap_or_default()
+    }
+
+    pub fn dimensions(self) -> (u64, u64) {
+        match self {
+            Self::R720p => (1280, 720),
+            Self::R1080p => (1920, 1080),
+            Self::R1440p => (2560, 1440),
+            Self::R2160p => (3840, 2160),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::R720p => "720p",
+            Self::R1080p => "1080p",
+            Self::R1440p => "1440p",
+            Self::R2160p => "4K",
+        }
+    }
+}
+
+pub fn airplay_fps_from_env() -> u64 {
+    match std::env::var("IPHONE_MIRROR_AIRPLAY_FPS").ok().as_deref() {
+        Some("30") => 30,
+        _ => 60,
+    }
+}
+
 pub struct AirPlayCallbacks {
     pub frame_tx: mpsc::Sender<DecodedFrame>,
     pub frame_count: Arc<AtomicU64>,
@@ -33,6 +88,8 @@ pub struct AirPlayCallbacks {
     pub orientation_cb: Arc<dyn Fn(DisplayRotation) + Send + Sync>,
     pub receiver_name: String,
     pub device_id: String,
+    pub resolution: AirPlayResolution,
+    pub max_fps: u64,
 }
 
 pub struct RtspServer {
@@ -323,10 +380,12 @@ async fn dispatch_request(
             resp
         }
         ("GET", "/info") => {
-            let bplist = build_info_plist(
+            let bplist = build_info_plist_with_display(
                 &callbacks.receiver_name,
                 &callbacks.device_id,
                 &identity.public_key_bytes(),
+                callbacks.resolution,
+                callbacks.max_fps,
             );
             RtspResponse::ok().with_body("application/x-apple-binary-plist", bplist)
         }
@@ -682,8 +741,19 @@ async fn spawn_ntp_client(
     Ok(port)
 }
 
-/// Builds the binary plist returned by `GET /info`.
+/// Builds the binary plist returned by `GET /info` with default 1080p60 display geometry.
 pub fn build_info_plist(name: &str, device_id: &str, pk: &[u8; 32]) -> Vec<u8> {
+    build_info_plist_with_display(name, device_id, pk, AirPlayResolution::R1080p, 60)
+}
+
+/// Builds the binary plist returned by `GET /info` with configurable resolution & FPS.
+pub fn build_info_plist_with_display(
+    name: &str,
+    device_id: &str,
+    pk: &[u8; 32],
+    resolution: AirPlayResolution,
+    max_fps: u64,
+) -> Vec<u8> {
     let mut dict = plist::Dictionary::new();
     dict.insert("deviceID".into(), Value::String(device_id.to_string()));
     dict.insert("macAddress".into(), Value::String(device_id.to_string()));
@@ -734,6 +804,8 @@ pub fn build_info_plist(name: &str, device_id: &str, pk: &[u8; 32]) -> Vec<u8> {
         Value::Array(vec![Value::Dictionary(fmt0), Value::Dictionary(fmt1)]),
     );
 
+    let (disp_w, disp_h) = resolution.dimensions();
+    let fps = max_fps.clamp(15, 60);
     let mut disp = plist::Dictionary::new();
     disp.insert(
         "uuid".into(),
@@ -741,13 +813,13 @@ pub fn build_info_plist(name: &str, device_id: &str, pk: &[u8; 32]) -> Vec<u8> {
     );
     disp.insert("widthPhysical".into(), Value::Integer(0u64.into()));
     disp.insert("heightPhysical".into(), Value::Integer(0u64.into()));
-    disp.insert("width".into(), Value::Integer(1920u64.into()));
-    disp.insert("height".into(), Value::Integer(1080u64.into()));
-    disp.insert("widthPixels".into(), Value::Integer(1920u64.into()));
-    disp.insert("heightPixels".into(), Value::Integer(1080u64.into()));
+    disp.insert("width".into(), Value::Integer(disp_w.into()));
+    disp.insert("height".into(), Value::Integer(disp_h.into()));
+    disp.insert("widthPixels".into(), Value::Integer(disp_w.into()));
+    disp.insert("heightPixels".into(), Value::Integer(disp_h.into()));
     disp.insert("rotation".into(), Value::Boolean(false));
-    disp.insert("refreshRate".into(), Value::Real(1.0 / 60.0));
-    disp.insert("maxFPS".into(), Value::Integer(60u64.into()));
+    disp.insert("refreshRate".into(), Value::Real(1.0 / (fps as f64)));
+    disp.insert("maxFPS".into(), Value::Integer(fps.into()));
     disp.insert("overscanned".into(), Value::Boolean(false));
     disp.insert("features".into(), Value::Integer(14u64.into()));
     dict.insert(
@@ -785,6 +857,35 @@ mod tests {
         assert_eq!(
             dict.get("name").and_then(|v| v.as_string()),
             Some("iPhone Mirror")
+        );
+
+        let uhd_info = build_info_plist_with_display(
+            "iPhone Mirror",
+            "4A:11:22:33:44:55",
+            &[0x55u8; 32],
+            AirPlayResolution::R1440p,
+            30,
+        );
+        let parsed_uhd = Value::from_reader(Cursor::new(uhd_info)).unwrap();
+        let disp = parsed_uhd
+            .as_dictionary()
+            .unwrap()
+            .get("displays")
+            .and_then(|v| v.as_array())
+            .unwrap()[0]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(
+            disp.get("width").and_then(|v| v.as_unsigned_integer()),
+            Some(2560)
+        );
+        assert_eq!(
+            disp.get("height").and_then(|v| v.as_unsigned_integer()),
+            Some(1440)
+        );
+        assert_eq!(
+            disp.get("maxFPS").and_then(|v| v.as_unsigned_integer()),
+            Some(30)
         );
     }
 

@@ -2,6 +2,7 @@
 //! Native Glassmorphism Launcher UI for Linux, matching the macOS SwiftUI launcher.
 
 use crate::{
+    airplay::rtsp::AirPlayResolution,
     notifications::{
         fallback_relay::{forward_notification_http, NotificationEngine},
         ipc::{decode_b64, DaemonToHostMessage, HostToDaemonMessage},
@@ -11,6 +12,7 @@ use crate::{
         linux_desktop::LinuxDesktopNotifier,
         IosNotification, NotificationSettings,
     },
+    protocol::display_client::StreamBitratePreset,
     transport::device_scanner::TransportPreference,
     ui::metal_renderer::MetalRenderer,
 };
@@ -57,11 +59,21 @@ pub struct LauncherSettings {
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
+    pub stream_bitrate: StreamBitratePreset,
+    #[serde(default)]
+    pub airplay_resolution: AirPlayResolution,
+    #[serde(default = "default_60")]
+    pub airplay_fps: u32,
+    #[serde(default)]
     pub notifications: NotificationSettings,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_60() -> u32 {
+    60
 }
 
 impl Default for LauncherSettings {
@@ -71,6 +83,9 @@ impl Default for LauncherSettings {
             auto_rotate: true,
             auto_connect: false,
             auto_check_updates: true,
+            stream_bitrate: StreamBitratePreset::Auto,
+            airplay_resolution: AirPlayResolution::R1080p,
+            airplay_fps: 60,
             notifications: NotificationSettings::default(),
         }
     }
@@ -330,6 +345,9 @@ enum HitAction {
     ToggleAutoCheckUpdates,
     SettingsCheckUpdates,
     SettingsSelectTransport(TransportPreference),
+    SettingsSelectBitrate(StreamBitratePreset),
+    SettingsSelectAirplayRes(AirPlayResolution),
+    SettingsToggleAirplayFps,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1590,6 +1608,24 @@ impl LauncherApp {
             return;
         };
 
+        let bitrate_str = match self.settings.stream_bitrate {
+            StreamBitratePreset::Auto => "auto",
+            StreamBitratePreset::High => "high",
+            StreamBitratePreset::Balanced => "balanced",
+            StreamBitratePreset::Saver => "saver",
+        };
+        let airplay_res_str = match self.settings.airplay_resolution {
+            AirPlayResolution::R720p => "720p",
+            AirPlayResolution::R1080p => "1080p",
+            AirPlayResolution::R1440p => "1440p",
+            AirPlayResolution::R2160p => "4k",
+        };
+        let airplay_fps_str = if self.settings.airplay_fps <= 30 {
+            "30"
+        } else {
+            "60"
+        };
+
         let mut cmd = tokio::process::Command::new(exe);
         cmd.arg("mirror")
             .env("IPHONE_MIRROR_SESSION_WORKER", "1")
@@ -1597,6 +1633,9 @@ impl LauncherApp {
                 "IPHONE_MIRROR_AUTO_ROTATE",
                 if self.settings.auto_rotate { "1" } else { "0" },
             )
+            .env("IPHONE_MIRROR_STREAM_BITRATE", bitrate_str)
+            .env("IPHONE_MIRROR_AIRPLAY_RESOLUTION", airplay_res_str)
+            .env("IPHONE_MIRROR_AIRPLAY_FPS", airplay_fps_str)
             .kill_on_drop(true);
 
         if self.settings.transport == TransportPreference::Airplay {
@@ -1830,6 +1869,22 @@ impl LauncherApp {
                 self.settings.transport = mode;
                 save_launcher_settings(&self.settings);
                 self.sync_selection();
+            }
+            HitAction::SettingsSelectBitrate(preset) => {
+                self.settings.stream_bitrate = preset;
+                save_launcher_settings(&self.settings);
+            }
+            HitAction::SettingsSelectAirplayRes(res) => {
+                self.settings.airplay_resolution = res;
+                save_launcher_settings(&self.settings);
+            }
+            HitAction::SettingsToggleAirplayFps => {
+                self.settings.airplay_fps = if self.settings.airplay_fps <= 30 {
+                    60
+                } else {
+                    30
+                };
+                save_launcher_settings(&self.settings);
             }
         }
         self.request_redraw();
@@ -2909,8 +2964,8 @@ impl LauncherApp {
         // Clear underlying hitboxes so clicks inside modal only interact with modal
         self.hit_regions.clear();
 
-        let mw = 470.0_f32.min(lw - 40.0);
-        let mh = 326.0_f32.min(lh - 40.0);
+        let mw = 486.0_f32.min(lw - 40.0);
+        let mh = 456.0_f32.min(lh - 32.0);
         let modal = Rect::new((lw - mw) * 0.5, (lh - mh) * 0.5, mw, mh);
         c.draw_glass_surface(modal, 20.0, 0.09);
 
@@ -2997,7 +3052,119 @@ impl LauncherApp {
             });
         }
 
-        y += 46.0;
+        y += 40.0;
+        c.draw_text(
+            &mut self.fonts,
+            "Stream Bitrate (USB / Wi-Fi)",
+            ix,
+            y,
+            11.8,
+            true,
+            ColorRgba::white(0.82),
+        );
+        y += 18.0;
+        let bitrates = [
+            (StreamBitratePreset::Auto, "Auto"),
+            (StreamBitratePreset::High, "25 Mbps"),
+            (StreamBitratePreset::Balanced, "12 Mbps"),
+            (StreamBitratePreset::Saver, "6 Mbps"),
+        ];
+        for (i, (preset, label)) in bitrates.iter().enumerate() {
+            let r = Rect::new(ix + i as f32 * (seg_w + 4.0), y, seg_w, 26.0);
+            let sel = self.settings.stream_bitrate == *preset;
+            c.fill_rounded_rect(
+                r,
+                7.0,
+                if sel {
+                    ColorRgba::rgba(0.24, 0.54, 1.0, 0.80)
+                } else {
+                    ColorRgba::white(0.08)
+                },
+            );
+            c.stroke_rounded_rect(r, 7.0, 1.0, ColorRgba::white(if sel { 0.35 } else { 0.14 }));
+            c.draw_text_centered(
+                &mut self.fonts,
+                label,
+                r.x + r.w * 0.5,
+                r.y + 6.5,
+                10.8,
+                sel,
+                ColorRgba::white(if sel { 0.98 } else { 0.78 }),
+            );
+            self.hit_regions.push(HitRegion {
+                rect: r,
+                action: HitAction::SettingsSelectBitrate(*preset),
+            });
+        }
+
+        y += 34.0;
+        c.draw_text(
+            &mut self.fonts,
+            "AirPlay Resolution & FPS",
+            ix,
+            y,
+            11.8,
+            true,
+            ColorRgba::white(0.82),
+        );
+        y += 18.0;
+        let airplay_res = [
+            (AirPlayResolution::R720p, "720p"),
+            (AirPlayResolution::R1080p, "1080p"),
+            (AirPlayResolution::R1440p, "1440p"),
+            (AirPlayResolution::R2160p, "4K"),
+        ];
+        let res_seg_w = (iw - 16.0 - 58.0) / 4.0;
+        for (i, (res, label)) in airplay_res.iter().enumerate() {
+            let r = Rect::new(ix + i as f32 * (res_seg_w + 4.0), y, res_seg_w, 26.0);
+            let sel = self.settings.airplay_resolution == *res;
+            c.fill_rounded_rect(
+                r,
+                7.0,
+                if sel {
+                    ColorRgba::rgba(0.24, 0.54, 1.0, 0.80)
+                } else {
+                    ColorRgba::white(0.08)
+                },
+            );
+            c.stroke_rounded_rect(r, 7.0, 1.0, ColorRgba::white(if sel { 0.35 } else { 0.14 }));
+            c.draw_text_centered(
+                &mut self.fonts,
+                label,
+                r.x + r.w * 0.5,
+                r.y + 6.5,
+                10.8,
+                sel,
+                ColorRgba::white(if sel { 0.98 } else { 0.78 }),
+            );
+            self.hit_regions.push(HitRegion {
+                rect: r,
+                action: HitAction::SettingsSelectAirplayRes(*res),
+            });
+        }
+        let fps_rect = Rect::new(ix + iw - 54.0, y, 54.0, 26.0);
+        c.fill_rounded_rect(fps_rect, 7.0, ColorRgba::white(0.10));
+        c.stroke_rounded_rect(fps_rect, 7.0, 1.0, ColorRgba::white(0.20));
+        let fps_lbl = if self.settings.airplay_fps <= 30 {
+            "30fps"
+        } else {
+            "60fps"
+        };
+        c.draw_text_centered(
+            &mut self.fonts,
+            fps_lbl,
+            fps_rect.x + fps_rect.w * 0.5,
+            fps_rect.y + 6.5,
+            10.8,
+            true,
+            ColorRgba::white(0.95),
+        );
+        self.hit_regions.push(HitRegion {
+            rect: fps_rect,
+            action: HitAction::SettingsToggleAirplayFps,
+        });
+
+        y += 38.0;
         let toggles = [
             (
                 "Connect automatically when an iPhone appears",

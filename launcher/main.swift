@@ -205,6 +205,9 @@ final class LauncherModel: ObservableObject {
     @AppStorage("autoRotate") var autoRotate = true
     @AppStorage("autoConnect") var autoConnect = false
     @AppStorage("autoCheckUpdates") var autoCheckUpdates = true
+    @AppStorage("streamBitrate") var streamBitrate = "auto"
+    @AppStorage("airplayResolution") var airplayResolution = "1080p"
+    @AppStorage("airplayFps") var airplayFps = 60
     @AppStorage("notificationsEnabled") var notificationsEnabled = true
     @AppStorage("keepInMenuBar") var keepInMenuBar = true
     @AppStorage("muteWhileMirroring") var muteWhileMirroring = true
@@ -710,6 +713,9 @@ final class LauncherModel: ObservableObject {
         var environment = ProcessInfo.processInfo.environment
         environment["IPHONE_MIRROR_SESSION_WORKER"] = "1"
         environment["IPHONE_MIRROR_AUTO_ROTATE"] = autoRotate ? "1" : "0"
+        environment["IPHONE_MIRROR_STREAM_BITRATE"] = streamBitrate
+        environment["IPHONE_MIRROR_AIRPLAY_RESOLUTION"] = airplayResolution
+        environment["IPHONE_MIRROR_AIRPLAY_FPS"] = String(airplayFps)
         if let pending = pendingLaunchBundleID, !pending.isEmpty {
             environment["IPHONE_MIRROR_LAUNCH_BUNDLE_ID"] = pending
             pendingLaunchBundleID = nil
@@ -1579,6 +1585,9 @@ struct SettingsView: View {
     @AppStorage("autoRotate") private var autoRotate = true
     @AppStorage("autoConnect") private var autoConnect = false
     @AppStorage("autoCheckUpdates") private var autoCheckUpdates = true
+    @AppStorage("streamBitrate") private var streamBitrate = "auto"
+    @AppStorage("airplayResolution") private var airplayResolution = "1080p"
+    @AppStorage("airplayFps") private var airplayFps = 60
 
     var body: some View {
         Form {
@@ -1587,6 +1596,25 @@ struct SettingsView: View {
                 Text("USB only").tag("usb")
                 Text("Wi-Fi only").tag("wifi")
                 Text("AirPlay (H.264)").tag("airplay")
+            }
+
+            Section("Video & Quality") {
+                Picker("Bitrate (USB / Wi-Fi)", selection: $streamBitrate) {
+                    Text("Auto (Max)").tag("auto")
+                    Text("High (25 Mbps)").tag("high")
+                    Text("Balanced (12 Mbps)").tag("balanced")
+                    Text("Wi-Fi Saver (6 Mbps)").tag("saver")
+                }
+                Picker("AirPlay Resolution", selection: $airplayResolution) {
+                    Text("720p HD").tag("720p")
+                    Text("1080p Full HD").tag("1080p")
+                    Text("1440p QHD").tag("1440p")
+                    Text("4K UHD").tag("4k")
+                }
+                Picker("AirPlay Frame Rate", selection: $airplayFps) {
+                    Text("60 fps").tag(60)
+                    Text("30 fps").tag(30)
+                }
             }
             Toggle("Connect automatically when an iPhone appears", isOn: $autoConnect)
             Toggle("Resize the mirror window when orientation changes", isOn: $autoRotate)
@@ -1646,7 +1674,7 @@ struct SettingsView: View {
         }
         .modifier(GroupedFormStyle())
         .padding(8)
-        .frame(width: 500, height: 470)
+        .frame(width: 500, height: 550)
     }
 }
 

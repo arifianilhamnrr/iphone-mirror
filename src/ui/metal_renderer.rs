@@ -1089,8 +1089,8 @@ mod linux_impl {
         }
     }
 
-    /// Fast fixed-point NV12 -> XRGB8888 (`0xFFRRGGBB`) renderer with aspect-fit letterboxing
-    /// and 90/180/270 degree rotation.
+    /// Fast fixed-point NV12 -> XRGB8888 (`0xFFRRGGBB`) renderer with Q16 bilinear filtering,
+    /// aspect-fit letterboxing, and 90/180/270 degree rotation.
     pub fn render_nv12_to_xrgb(
         cpu: &crate::codec::decoder::CpuFrame,
         rotation: DisplayRotation,
@@ -1099,7 +1099,7 @@ mod linux_impl {
         dst: &mut [u32],
     ) {
         dst.fill(CLEAR_XRGB);
-        if dst_w == 0 || dst_h == 0 || cpu.width == 0 || cpu.height == 0 {
+        if dst_w == 0 || dst_h == 0 || cpu.width < 2 || cpu.height < 2 {
             return;
         }
         let luma_len = cpu.width * cpu.height;
@@ -1135,6 +1135,12 @@ mod linux_impl {
 
         let src_w = cpu.width;
         let src_h = cpu.height;
+        let max_sx = src_w - 1;
+        let max_sy = src_h - 1;
+        let uv_w = (src_w / 2).max(1);
+        let uv_h = (src_h / 2).max(1);
+        let max_cx = uv_w - 1;
+        let max_cy = uv_h - 1;
 
         for dy in 0..vp_h {
             let v_q16 = (dy * 65536) / vp_h;
@@ -1147,13 +1153,65 @@ mod linux_impl {
                     3 => (65535 - u_q16, 65535 - v_q16),
                     _ => (u_q16, v_q16),
                 };
-                let sx = ((su_q16 * (src_w - 1)) >> 16).min(src_w - 1);
-                let sy = ((sv_q16 * (src_h - 1)) >> 16).min(src_h - 1);
 
-                let y_val = y_plane[sy * src_w + sx] as i32;
-                let uv_idx = (sy >> 1) * src_w + (sx & !1);
-                let cb = uv_plane[uv_idx] as i32 - 128;
-                let cr = uv_plane[uv_idx + 1] as i32 - 128;
+                let x_q16 = su_q16 * max_sx;
+                let y_q16 = sv_q16 * max_sy;
+                let sx0 = (x_q16 >> 16).min(max_sx);
+                let sy0 = (y_q16 >> 16).min(max_sy);
+                let sx1 = (sx0 + 1).min(max_sx);
+                let sy1 = (sy0 + 1).min(max_sy);
+                let fx = (((x_q16 & 0xFFFF) + 128) >> 8) as i32;
+                let fy = (((y_q16 & 0xFFFF) + 128) >> 8) as i32;
+                let inv_fx = 256 - fx;
+                let inv_fy = 256 - fy;
+
+                let r0 = sy0 * src_w;
+                let r1 = sy1 * src_w;
+                let y00 = y_plane[r0 + sx0] as i32;
+                let y10 = y_plane[r0 + sx1] as i32;
+                let y01 = y_plane[r1 + sx0] as i32;
+                let y11 = y_plane[r1 + sx1] as i32;
+                let y_val =
+                    ((y00 * inv_fx + y10 * fx) * inv_fy + (y01 * inv_fx + y11 * fx) * fy + 32768)
+                        >> 16;
+
+                let cx_q16 = su_q16 * max_cx;
+                let cy_q16 = sv_q16 * max_cy;
+                let cx0 = (cx_q16 >> 16).min(max_cx);
+                let cy0 = (cy_q16 >> 16).min(max_cy);
+                let cx1 = (cx0 + 1).min(max_cx);
+                let cy1 = (cy0 + 1).min(max_cy);
+                let cfx = (((cx_q16 & 0xFFFF) + 128) >> 8) as i32;
+                let cfy = (((cy_q16 & 0xFFFF) + 128) >> 8) as i32;
+                let inv_cfx = 256 - cfx;
+                let inv_cfy = 256 - cfy;
+
+                let cr0 = cy0 * src_w;
+                let cr1 = cy1 * src_w;
+                let i00 = cr0 + cx0 * 2;
+                let i10 = cr0 + cx1 * 2;
+                let i01 = cr1 + cx0 * 2;
+                let i11 = cr1 + cx1 * 2;
+
+                let cb00 = uv_plane[i00] as i32;
+                let cb10 = uv_plane[i10] as i32;
+                let cb01 = uv_plane[i01] as i32;
+                let cb11 = uv_plane[i11] as i32;
+                let cb = (((cb00 * inv_cfx + cb10 * cfx) * inv_cfy
+                    + (cb01 * inv_cfx + cb11 * cfx) * cfy
+                    + 32768)
+                    >> 16)
+                    - 128;
+
+                let cr00 = uv_plane[i00 + 1] as i32;
+                let cr10 = uv_plane[i10 + 1] as i32;
+                let cr01 = uv_plane[i01 + 1] as i32;
+                let cr11 = uv_plane[i11 + 1] as i32;
+                let cr = (((cr00 * inv_cfx + cr10 * cfx) * inv_cfy
+                    + (cr01 * inv_cfx + cr11 * cfx) * cfy
+                    + 32768)
+                    >> 16)
+                    - 128;
 
                 // BT.709 video range fixed-point (scaled by 256)
                 let c = (y_val - 16).max(0) * 298;
@@ -1161,6 +1219,37 @@ mod linux_impl {
                 let g = ((c - 55 * cb - 136 * cr + 128) >> 8).clamp(0, 255) as u32;
                 let b = ((c + 541 * cb + 128) >> 8).clamp(0, 255) as u32;
                 *pixel = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::codec::decoder::CpuFrame;
+
+        #[test]
+        fn bilinear_nv12_interpolates_smoothly_across_rotations() {
+            let src = CpuFrame {
+                width: 4,
+                height: 4,
+                nv12: vec![
+                    16, 16, 235, 235, 16, 16, 235, 235, 16, 16, 235, 235, 16, 16, 235, 235, 128,
+                    128, 128, 128, 128, 128, 128, 128,
+                ],
+            };
+            let mut dst = vec![0_u32; 8 * 8];
+            for rot in [
+                DisplayRotation::Portrait,
+                DisplayRotation::LandscapeLeft,
+                DisplayRotation::PortraitUpsideDown,
+                DisplayRotation::LandscapeRight,
+            ] {
+                render_nv12_to_xrgb(&src, rot, 8, 8, &mut dst);
+                // Smooth step transition should yield intermediate grayscale values, not pure binary step
+                let unique_luma: std::collections::BTreeSet<u32> =
+                    dst.iter().map(|p| p & 0xFF).collect();
+                assert!(unique_luma.len() >= 3);
             }
         }
     }
