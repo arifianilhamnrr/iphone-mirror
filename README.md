@@ -2,10 +2,10 @@
 
 Native iPhone screen mirroring for **macOS** and **Linux (Wayland & X11)**, written in Rust.
 
-- Version: **0.5.1**
+- Version: **0.5.2**
 - Hosts:
   - **macOS 12 Monterey** or newer (tested up to macOS 26 Tahoe, `x86_64`)
-  - **Linux (All Distros)** — both **Wayland** (GNOME, KDE Plasma, Hyprland, Sway) and **X11** (XFCE, i3, Cinnamon, MATE) desktop environments via runtime dynamic loading (PipeWire / PulseAudio / ALSA audio)
+  - **Linux (`x86_64`, glibc >= 2.35)** — officially supported for general desktop users on both **Wayland** (GNOME, KDE Plasma, Hyprland, Sway) and **X11** (XFCE, i3, Cinnamon, MATE) across Ubuntu 22.04+, Pop!_OS 22.04/24.04+, Debian 12+, Linux Mint 21+, Fedora, Arch/CachyOS, and openSUSE via runtime dynamic loading (PipeWire / PulseAudio / ALSA audio)
 - Tested device: **iPhone SE on iOS 27.2.1**
 - Connections: **USB**, direct **Wi-Fi**, and optional **AirPlay (H.264)**
 - Status: stable
@@ -78,7 +78,7 @@ Native iPhone screen mirroring for **macOS** and **Linux (Wayland & X11)**, writ
 ## Installation (macOS)
 
 1. Open the [Releases](https://github.com/arifianilhamnrr/iphone-mirror/releases) page.
-2. Download `iPhone-Mirror-v0.5.1-macOS-x86_64.dmg`.
+2. Download `iPhone-Mirror-v0.5.2-macOS-x86_64.dmg`.
 3. Open the DMG.
 4. Drag **iPhone Mirror.app** into **Applications**.
 5. Eject the DMG.
@@ -93,20 +93,45 @@ The app is ad-hoc signed and not notarized. If Gatekeeper blocks the first launc
 
 Install only one copy of the app. Running another copy from the DMG or a build directory can create duplicate Launchpad entries.
 
-## Installation (Linux — All Distros, Wayland & X11)
+## Installation (Linux — Wayland & X11)
 
-One universal binary runs natively on **Wayland** (`wl_shm`) and **X11** (`XPutImage`) via dynamic library loading, with automatic **PipeWire -> PulseAudio -> ALSA** audio output and **Avahi** mDNS discovery:
+Linux support is intended for general desktop users. Release binaries are built on **Ubuntu 22.04 LTS** (**minimum `glibc 2.35`** baseline) and verified against `objdump -T` so a single executable runs natively on **Wayland** (`wl_shm`) and **X11** (`XPutImage`) via dynamic library loading, with automatic **PipeWire -> PulseAudio -> ALSA** audio and **Avahi** mDNS discovery.
 
-1. Download `iPhone-Mirror-vX.Y.Z-linux-x86_64.tar.gz` from [Releases](https://github.com/arifianilhamnrr/iphone-mirror/releases) (or build from source with `cargo build --release --locked`).
-2. Extract and run the universal installer (supports `apt`, `dnf`, `pacman`, `zypper`, and `apk`):
+**Supported distributions (`x86_64`, `glibc >= 2.35`):** Ubuntu 22.04 LTS / 24.04 LTS+, Pop!_OS 22.04 / 24.04 LTS+, Debian 12+, Linux Mint 21+, Fedora 36+, Arch / CachyOS, and openSUSE.
+
+### Option A: `.deb` (Ubuntu / Pop!_OS / Debian / Linux Mint)
 
 ```bash
-tar -xzf iPhone-Mirror-*-linux-x86_64.tar.gz
-cd iPhone-Mirror-*-linux-x86_64
+sudo apt install ./iphone-mirror_0.5.2_amd64.deb
+```
+
+### Option B: Portable `.AppImage` (Any Distro)
+
+```bash
+chmod +x iPhone-Mirror-v0.5.2-x86_64.AppImage
+./iPhone-Mirror-v0.5.2-x86_64.AppImage
+```
+
+### Option C: `.rpm` (Fedora / RHEL / openSUSE)
+
+```bash
+sudo dnf install ./iphone-mirror-0.5.2-1.x86_64.rpm
+```
+
+### Option D: Universal `.tar.gz` Archive (`install.sh`)
+
+```bash
+tar -xzf iPhone-Mirror-v0.5.2-linux-x86_64.tar.gz
+cd iPhone-Mirror-v0.5.2-linux-x86_64
 ./install.sh
 ```
 
-3. Launch **iPhone Mirror** from your desktop app menu (supports Auto, USB, Wi-Fi, and AirPlay in one unified launcher), or run `iphone-mirror` / `iphone-mirror airplay` / `iphone-mirror check-update` in a terminal.
+> [!NOTE]
+> **Runtime dependencies:** `usbmuxd` (USB iPhone discovery & tunnel), `avahi-daemon` & `avahi-utils` (Wi-Fi/AirPlay mDNS), `ffmpeg`, `wl-clipboard` or `xclip` (clipboard sync), `zenity` (file/save dialogs), `bluez` & `libnotify` (`ANCS` notifications), and PipeWire/PulseAudio/ALSA.
+>
+> **Linux vs macOS differences:** Linux renders frames with the built-in pure-Rust launcher, `wl_shm`/`XPutImage` windowing, software NV12 bilinear scaling, `libav` decoding, and BlueZ/FreeDesktop ANCS notifications (whereas macOS uses the SwiftUI launcher, VideoToolbox, Metal, AudioToolbox, and CoreBluetooth). Drag-and-drop Finder file staging is macOS-specific, while CLI `iphone-mirror send-files` works cross-platform.
+
+Launch **iPhone Mirror** from your application menu (Auto, USB, Wi-Fi, and AirPlay in one launcher), or run `iphone-mirror`, `iphone-mirror airplay`, or `iphone-mirror check-update` in a terminal.
 
 ## iPhone preparation
 
@@ -389,8 +414,8 @@ make package
 Generated artifacts:
 
 ```text
-dist/iPhone-Mirror-v0.5.1-macOS-x86_64.dmg
-dist/iPhone-Mirror-v0.5.1-macOS-x86_64.zip
+dist/iPhone-Mirror-v0.5.2-macOS-x86_64.dmg
+dist/iPhone-Mirror-v0.5.2-macOS-x86_64.zip
 dist/SHA256SUMS.txt
 ```
 

@@ -12,7 +12,7 @@ on:
 
 jobs:
   build-linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -22,7 +22,7 @@ jobs:
       - name: Install Linux runtime & packaging tools (ffmpeg, dpkg, rpmbuild, file)
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg dpkg rpm file desktop-file-utils curl
+          sudo apt-get install -y ffmpeg dpkg rpm file desktop-file-utils curl binutils
 
       - name: Cache Cargo registry & build artifacts
         uses: actions/cache@v4
@@ -31,13 +31,26 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: linux-ubuntu22.04-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run unit tests
         run: cargo test --lib --bins --locked
 
       - name: Build release binary
         run: cargo build --release --locked
+
+      - name: Verify ELF GLIBC baseline (<= 2.35)
+        run: |
+          MAX_GLIBC="$((objdump -T target/release/iphone-mirror | grep -o 'GLIBC_[0-9.]*' || true) | sort -Vu | tail -1)"
+          echo "Detected max GLIBC requirement: ${MAX_GLIBC:-none}"
+          if [ -n "$MAX_GLIBC" ]; then
+            HIGHEST="$(printf '%s\nGLIBC_2.35\n' "$MAX_GLIBC" | sort -Vu | tail -1)"
+            if [ "$HIGHEST" != "GLIBC_2.35" ]; then
+              echo "::error::Binary requires $MAX_GLIBC which exceeds GLIBC_2.35 baseline!"
+              objdump -T target/release/iphone-mirror | grep "$MAX_GLIBC" || true
+              exit 1
+            fi
+          fi
 
       - name: Package universal Linux formats (.tar.gz, .deb, .rpm, .AppImage)
         run: bash scripts/package-linux.sh
