@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Network
 import SwiftUI
 
@@ -42,17 +43,33 @@ private enum AppInfo {
             || remoteTag.lowercased().contains("rc")
         return localIsBeta && !remoteIsPrerelease
     }
+
+    static var currentArch: String {
+        #if arch(arm64)
+        return "arm64"
+        #else
+        return "x86_64"
+        #endif
+    }
+}
+
+struct GitHubReleaseAsset: Decodable, Equatable {
+    let name: String
+    let browser_download_url: String
+    let digest: String?
 }
 
 struct GitHubRelease: Decodable {
     let tag_name: String
     let name: String?
     let html_url: String
+    let assets: [GitHubReleaseAsset]?
 }
 
 struct AvailableUpdate: Equatable {
     let version: String
     let url: URL
+    let assets: [GitHubReleaseAsset]
 }
 
 struct Device: Codable, Identifiable, Hashable {
@@ -63,9 +80,11 @@ struct Device: Codable, Identifiable, Hashable {
     let port: UInt16?
     let name: String?
     let model: String?
+    let platform: String?
 
-    var id: String { "\(udid)-\(connection_type.id)" }
+    var id: String { "\(platform ?? "ios")-\(udid)-\(connection_type.id)" }
     var isRemote: Bool { host != nil && port != nil }
+    var isAndroid: Bool { platform == "android" }
 
     private static func isUUIDLike(_ value: String) -> Bool {
         let stripped = value.replacingOccurrences(of: "-", with: "").replacingOccurrences(of: ":", with: "")
@@ -84,7 +103,8 @@ struct Device: Codable, Identifiable, Hashable {
                 return shortHost
             }
         }
-        return connection_type == .usb ? "iPhone (USB)" : "iPhone (Wi-Fi)"
+        let base = isAndroid ? "Android" : "iPhone"
+        return connection_type == .usb ? "\(base) (USB)" : "\(base) (Wi-Fi)"
     }
 
     var displayName: String {
@@ -188,6 +208,8 @@ final class LauncherModel: ObservableObject {
     @Published var availableUpdate: AvailableUpdate?
     @Published var updateDismissed = false
     @Published var isCheckingUpdates = false
+    @Published var isInstallingUpdate = false
+    @Published var updateFailed = false
     @Published var updateStatusMessage: String?
 
     @Published var showNotificationsPanel = false
@@ -233,7 +255,10 @@ final class LauncherModel: ObservableObject {
     }
 
     var usbDevice: Device? {
-        devices.first(where: { $0.connection_type == .usb })
+        if let selected, selected.connection_type == .usb {
+            return selected
+        }
+        return devices.first(where: { $0.connection_type == .usb })
     }
 
     var filteredDevices: [Device] {
@@ -250,7 +275,7 @@ final class LauncherModel: ObservableObject {
             let hostKey = device.host?
                 .trimmingCharacters(in: CharacterSet(charactersIn: "."))
                 .lowercased()
-            let nameKey = device.resolvedUserName.lowercased()
+            let nameKey = "\(device.platform ?? "ios"):\(device.resolvedUserName.lowercased())"
 
             if seenUDIDs.contains(device.udid) {
                 return false
@@ -494,8 +519,9 @@ final class LauncherModel: ObservableObject {
     }
 
     func checkForUpdates(silent: Bool = false) async {
-        guard !isCheckingUpdates else { return }
+        guard !isCheckingUpdates, !isInstallingUpdate else { return }
         isCheckingUpdates = true
+        updateFailed = false
         defer { isCheckingUpdates = false }
         if !silent {
             updateStatusMessage = "Checking GitHub releases…"
@@ -525,7 +551,11 @@ final class LauncherModel: ObservableObject {
                 than: AppInfo.version,
                 localIsBeta: AppInfo.isBeta
             ), let htmlURL = URL(string: release.html_url) {
-                availableUpdate = AvailableUpdate(version: remoteVersion, url: htmlURL)
+                availableUpdate = AvailableUpdate(
+                    version: remoteVersion,
+                    url: htmlURL,
+                    assets: release.assets ?? []
+                )
                 updateDismissed = false
                 updateStatusMessage = "Update available: v\(remoteVersion)"
             } else {
@@ -544,6 +574,421 @@ final class LauncherModel: ObservableObject {
     func openUpdateDownload() {
         guard let url = availableUpdate?.url else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    func installAvailableUpdate() async {
+        guard !isInstallingUpdate, !isCheckingUpdates, let update = availableUpdate else { return }
+        let currentAppURL = Bundle.main.bundleURL
+        guard currentAppURL.pathExtension == "app" else {
+            updateFailed = true
+            updateStatusMessage = "Auto-update requires running iPhone Mirror.app bundle."
+            return
+        }
+        if currentAppURL.path.hasPrefix("/Volumes/") {
+            updateFailed = true
+            updateStatusMessage = "Move iPhone Mirror.app to Applications before updating."
+            return
+        }
+
+        guard let (mainAsset, checksumAsset) = Self.selectMacOSAssets(from: update.assets) else {
+            updateFailed = true
+            updateStatusMessage = "No compatible macOS package in release v\(update.version)."
+            return
+        }
+        guard let assetURL = URL(string: mainAsset.browser_download_url) else {
+            updateFailed = true
+            updateStatusMessage = "Invalid release asset URL."
+            return
+        }
+
+        isInstallingUpdate = true
+        updateFailed = false
+        defer { isInstallingUpdate = false }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("iphone-mirror-update-\(UUID().uuidString)", isDirectory: true)
+        var keepTempForRelaunch = false
+        defer {
+            if !keepTempForRelaunch {
+                try? FileManager.default.removeItem(at: tempDir)
+            }
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+            updateStatusMessage = "Downloading v\(update.version)…"
+            let downloadedArchive = tempDir.appendingPathComponent(mainAsset.name)
+            var dlRequest = URLRequest(url: assetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 300)
+            dlRequest.setValue("iPhone-Mirror/\(AppInfo.version)", forHTTPHeaderField: "User-Agent")
+            try await downloadFile(for: dlRequest, to: downloadedArchive)
+
+            var checksumsText: String?
+            if let checksumAsset, let sumURL = URL(string: checksumAsset.browser_download_url) {
+                var sumReq = URLRequest(url: sumURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+                sumReq.setValue("iPhone-Mirror/\(AppInfo.version)", forHTTPHeaderField: "User-Agent")
+                if let (sumData, sumResp) = try? await fetchData(for: sumReq),
+                   let http = sumResp as? HTTPURLResponse, http.statusCode == 200 {
+                    checksumsText = String(data: sumData, encoding: .utf8)
+                }
+            }
+
+            updateStatusMessage = "Verifying SHA-256…"
+            let actualSHA = try await Self.computeSHA256Hex(fileURL: downloadedArchive)
+            try Self.verifyMacOSSHA256(
+                actualHex: actualSHA,
+                asset: mainAsset,
+                checksumsText: checksumsText
+            )
+
+            updateStatusMessage = "Extracting update…"
+            let extractDir = tempDir.appendingPathComponent("extracted", isDirectory: true)
+            try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
+            let newAppURL = try await Self.extractMacOSAppBundle(
+                archiveURL: downloadedArchive,
+                extractDir: extractDir
+            )
+
+            _ = try? await Self.runProcess(
+                "/usr/bin/xattr",
+                arguments: ["-dr", "com.apple.quarantine", newAppURL.path]
+            )
+            let (csCode, csOutput) = try await Self.runProcess(
+                "/usr/bin/codesign",
+                arguments: ["--verify", "--deep", "--strict", newAppURL.path]
+            )
+            guard csCode == 0 else {
+                throw NSError(
+                    domain: "iPhoneMirrorUpdater",
+                    code: Int(csCode),
+                    userInfo: [NSLocalizedDescriptionKey: "Bundle signature check failed: \(csOutput)"]
+                )
+            }
+
+            updateStatusMessage = "Installing & restarting…"
+            let scriptURL = tempDir.appendingPathComponent("apply_update.sh")
+            let scriptBody = """
+            #!/bin/sh
+            set -e
+            PID="$1"
+            NEW_APP="$2"
+            CUR_APP="$3"
+            WORK_DIR="$4"
+            BAK_APP="${CUR_APP}.update-bak"
+            i=0
+            while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 75 ]; do
+              sleep 0.2
+              i=$((i + 1))
+            done
+            rm -rf "$BAK_APP"
+            if [ -e "$CUR_APP" ]; then
+              mv "$CUR_APP" "$BAK_APP"
+            fi
+            if ! mv "$NEW_APP" "$CUR_APP"; then
+              if [ -e "$BAK_APP" ]; then
+                mv "$BAK_APP" "$CUR_APP" || true
+              fi
+              exit 1
+            fi
+            rm -rf "$BAK_APP"
+            /usr/bin/open -n "$CUR_APP"
+            rm -rf "$WORK_DIR"
+            """
+            try scriptBody.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+
+            let pidArg = "\(ProcessInfo.processInfo.processIdentifier)"
+            let parentWritable = FileManager.default.isWritableFile(
+                atPath: currentAppURL.deletingLastPathComponent().path
+            )
+            if parentWritable {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+                proc.arguments = [scriptURL.path, pidArg, newAppURL.path, currentAppURL.path, tempDir.path]
+                proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                try proc.run()
+            } else {
+                let cmd = [scriptURL.path, pidArg, newAppURL.path, currentAppURL.path, tempDir.path]
+                    .map(Self.shellQuote)
+                    .joined(separator: " ")
+                let shellLine = "nohup /bin/sh \(cmd) >/dev/null 2>&1 &"
+                let escaped = shellLine
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                guard let appleScript = NSAppleScript(
+                    source: "do shell script \"\(escaped)\" with administrator privileges"
+                ) else {
+                    throw NSError(
+                        domain: "iPhoneMirrorUpdater",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "Failed to initialize administrator prompt."]
+                    )
+                }
+                var scriptError: NSDictionary?
+                appleScript.executeAndReturnError(&scriptError)
+                if let scriptError {
+                    let msg = (scriptError[NSAppleScript.errorMessage] as? String)
+                        ?? "Administrator permission is required to update Applications."
+                    throw NSError(
+                        domain: "iPhoneMirrorUpdater",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: msg]
+                    )
+                }
+            }
+
+            keepTempForRelaunch = true
+            if backendRunning {
+                disconnect()
+            }
+            prepareForExplicitQuit()
+            NSApp.terminate(nil)
+        } catch {
+            updateFailed = true
+            updateStatusMessage = error.localizedDescription
+        }
+    }
+
+    private nonisolated static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private nonisolated static func selectMacOSAssets(
+        from assets: [GitHubReleaseAsset]
+    ) -> (GitHubReleaseAsset, GitHubReleaseAsset?)? {
+        let checksumAsset = assets.first { $0.name.caseInsensitiveCompare("SHA256SUMS.txt") == .orderedSame }
+            ?? assets.first {
+                let lower = $0.name.lowercased()
+                return lower.hasPrefix("sha256sums") && lower.contains("macos")
+            }
+
+        let arch = AppInfo.currentArch.lowercased()
+        let isMacAsset: (GitHubReleaseAsset) -> Bool = { asset in
+            asset.name.lowercased().contains("macos")
+        }
+        let matchesArch: (GitHubReleaseAsset, String) -> Bool = { asset, needle in
+            asset.name.lowercased().contains(needle)
+        }
+
+        let zips = assets.filter { isMacAsset($0) && $0.name.lowercased().hasSuffix(".zip") }
+        if let preferredZip = zips.first(where: { matchesArch($0, arch) })
+            ?? zips.first(where: { matchesArch($0, "universal") })
+            ?? zips.first(where: { matchesArch($0, "x86_64") })
+            ?? zips.first {
+            return (preferredZip, checksumAsset)
+        }
+
+        let dmgs = assets.filter { isMacAsset($0) && $0.name.lowercased().hasSuffix(".dmg") }
+        if let preferredDmg = dmgs.first(where: { matchesArch($0, arch) })
+            ?? dmgs.first(where: { matchesArch($0, "universal") })
+            ?? dmgs.first(where: { matchesArch($0, "x86_64") })
+            ?? dmgs.first {
+            return (preferredDmg, checksumAsset)
+        }
+
+        return nil
+    }
+
+    private nonisolated static func computeSHA256Hex(fileURL: URL) async throws -> String {
+        try await Task.detached(priority: .userInitiated) {
+            let handle = try FileHandle(forReadingFrom: fileURL)
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            while true {
+                let chunk = autoreleasepool {
+                    handle.readData(ofLength: 64 * 1024)
+                }
+                if chunk.isEmpty { break }
+                hasher.update(data: chunk)
+            }
+            let digest = hasher.finalize()
+            return digest.map { String(format: "%02x", $0) }.joined()
+        }.value
+    }
+
+    private nonisolated static func verifyMacOSSHA256(
+        actualHex: String,
+        asset: GitHubReleaseAsset,
+        checksumsText: String?
+    ) throws {
+        let actual = actualHex.lowercased()
+        var verifiedSources = 0
+
+        if let rawDigest = asset.digest?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            let lowerDigest = rawDigest.lowercased()
+            if lowerDigest.hasPrefix("sha256:") {
+                let expected = String(lowerDigest.dropFirst("sha256:".count))
+                if expected.count == 64 {
+                    guard actual == expected else {
+                        throw NSError(
+                            domain: "iPhoneMirrorUpdater",
+                            code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: "SHA-256 verification failed for \(asset.name)."]
+                        )
+                    }
+                    verifiedSources += 1
+                }
+            }
+        }
+
+        if let checksumsText {
+            for line in checksumsText.split(whereSeparator: \.isNewline) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+                let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+                guard parts.count == 2 else { continue }
+                let expected = String(parts[0]).lowercased()
+                let rawName = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "* "))
+                let fileName = (rawName as NSString).lastPathComponent
+                if fileName == asset.name {
+                    guard actual == expected else {
+                        throw NSError(
+                            domain: "iPhoneMirrorUpdater",
+                            code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: "SHA256SUMS mismatch for \(asset.name)."]
+                        )
+                    }
+                    verifiedSources += 1
+                }
+            }
+        }
+
+        if verifiedSources == 0 {
+            throw NSError(
+                domain: "iPhoneMirrorUpdater",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Release missing SHA-256 checksum for \(asset.name)."]
+            )
+        }
+    }
+
+    private nonisolated static func extractMacOSAppBundle(
+        archiveURL: URL,
+        extractDir: URL
+    ) async throws -> URL {
+        let lowerName = archiveURL.lastPathComponent.lowercased()
+        if lowerName.hasSuffix(".zip") {
+            let (code, output) = try await runProcess(
+                "/usr/bin/ditto",
+                arguments: ["-x", "-k", archiveURL.path, extractDir.path]
+            )
+            guard code == 0 else {
+                throw NSError(
+                    domain: "iPhoneMirrorUpdater",
+                    code: Int(code),
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to unzip release archive: \(output)"]
+                )
+            }
+            if let app = findAppBundle(in: extractDir) {
+                return app
+            }
+            throw NSError(
+                domain: "iPhoneMirrorUpdater",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "Zip archive did not contain an .app bundle."]
+            )
+        } else if lowerName.hasSuffix(".dmg") {
+            let mountDir = extractDir.appendingPathComponent("dmg-mount", isDirectory: true)
+            try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
+            let (attachCode, attachOut) = try await runProcess(
+                "/usr/bin/hdiutil",
+                arguments: ["attach", archiveURL.path, "-nobrowse", "-readonly", "-mountpoint", mountDir.path]
+            )
+            guard attachCode == 0 else {
+                throw NSError(
+                    domain: "iPhoneMirrorUpdater",
+                    code: Int(attachCode),
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to mount DMG installer: \(attachOut)"]
+                )
+            }
+            let appOut = extractDir.appendingPathComponent("iPhone Mirror.app", isDirectory: true)
+            var copyResult: (Int32, String) = (1, "Missing .app bundle inside DMG")
+            if let dmgApp = findAppBundle(in: mountDir) {
+                copyResult = try await runProcess("/usr/bin/ditto", arguments: [dmgApp.path, appOut.path])
+            }
+            _ = try? await runProcess("/usr/bin/hdiutil", arguments: ["detach", mountDir.path, "-force"])
+            guard copyResult.0 == 0 else {
+                throw NSError(
+                    domain: "iPhoneMirrorUpdater",
+                    code: Int(copyResult.0),
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to copy app from DMG: \(copyResult.1)"]
+                )
+            }
+            return appOut
+        } else {
+            throw NSError(
+                domain: "iPhoneMirrorUpdater",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "Unsupported package format: \(archiveURL.lastPathComponent)"]
+            )
+        }
+    }
+
+    private nonisolated static func findAppBundle(in dir: URL) -> URL? {
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        if let exact = items.first(where: { $0.lastPathComponent == "iPhone Mirror.app" }) {
+            return exact
+        }
+        return items.first(where: { $0.pathExtension == "app" })
+    }
+
+    private nonisolated static func runProcess(
+        _ executablePath: String,
+        arguments: [String]
+    ) async throws -> (Int32, String) {
+        try await Task.detached(priority: .userInitiated) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: executablePath)
+            proc.arguments = arguments
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (proc.terminationStatus, text)
+        }.value
+    }
+
+    private func downloadFile(for request: URLRequest, to destinationURL: URL) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            URLSession.shared.downloadTask(with: request) { tempURL, response, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                    continuation.resume(throwing: NSError(
+                        domain: "iPhoneMirrorUpdater",
+                        code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey: "Download failed with HTTP \(http.statusCode)."]
+                    ))
+                    return
+                }
+                guard let tempURL else {
+                    continuation.resume(throwing: URLError(.badServerResponse))
+                    return
+                }
+                do {
+                    if FileManager.default.fileExists(atPath: destinationURL.path) {
+                        try FileManager.default.removeItem(at: destinationURL)
+                    }
+                    try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }.resume()
+        }
     }
 
     private func fetchData(for request: URLRequest) async throws -> (Data, URLResponse) {
@@ -734,6 +1179,7 @@ final class LauncherModel: ObservableObject {
             }
         } else if let device = selected {
             environment["IPHONE_MIRROR_UDID"] = device.udid
+            environment["IPHONE_MIRROR_PLATFORM"] = device.isAndroid ? "android" : "ios"
             environment["IPHONE_MIRROR_TRANSPORT"] = device.connection_type == .network ? "wifi" : "usb"
             if device.isRemote, let host = device.host, let port = device.port {
                 environment["IPHONE_MIRROR_WIFI_HOST"] = host
@@ -1265,7 +1711,7 @@ struct ContentView: View {
                     Spacer()
                     Button {
                         if model.availableUpdate != nil {
-                            model.openUpdateDownload()
+                            Task { await model.installAvailableUpdate() }
                         } else {
                             Task { await model.checkForUpdates(silent: false) }
                         }
@@ -1273,7 +1719,10 @@ struct ContentView: View {
                         HStack(spacing: 4) {
                             Image(systemName: model.availableUpdate != nil ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath")
                                 .font(.system(size: 10.5, weight: .semibold))
-                            if let update = model.availableUpdate {
+                            if model.isInstallingUpdate {
+                                Text("Updating…")
+                                    .font(.system(size: 10, weight: .semibold))
+                            } else if let update = model.availableUpdate {
                                 Text("v\(update.version)")
                                     .font(.system(size: 10, weight: .semibold))
                             }
@@ -1293,8 +1742,8 @@ struct ContentView: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .disabled(model.isCheckingUpdates)
-                    .help(model.availableUpdate != nil ? "Download update" : "Check for GitHub updates")
+                    .disabled(model.isCheckingUpdates || model.isInstallingUpdate)
+                    .help(model.availableUpdate != nil ? "Install update" : "Check for GitHub updates")
                 }
             }
             .padding(18)
@@ -1384,7 +1833,7 @@ struct ContentView: View {
                         .font(.system(size: 25, weight: .bold))
                         .foregroundColor(.white)
 
-                    Text("\(device.displayName) · \(device.connection_type.label) HEVC")
+                    Text("\(device.displayName) · \(device.connection_type.label) \(device.isAndroid ? "H.264" : "HEVC")")
                         .font(.system(size: 13))
                         .foregroundColor(Color.white.opacity(0.72))
                         .padding(.top, 6)
@@ -1406,11 +1855,11 @@ struct ContentView: View {
                         .foregroundColor(Color.white.opacity(0.55))
                         .padding(.bottom, 18)
 
-                    Text("Connect an iPhone")
+                    Text("Connect a Phone")
                         .font(.system(size: 24, weight: .bold))
                         .foregroundColor(.white)
 
-                    Text("Plug in USB for the lowest latency, use paired Wi-Fi, or switch the mode selector to AirPlay.")
+                    Text("Plug in an iPhone or Android (USB Debugging), use paired Wi-Fi, or switch to AirPlay.")
                         .font(.system(size: 13))
                         .foregroundColor(Color.white.opacity(0.70))
                         .multilineTextAlignment(.center)
@@ -1470,28 +1919,55 @@ struct ContentView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(Color(red: 0.48, green: 0.80, blue: 1.0))
-            Text("Update available: v\(update.version)")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.white)
-            Spacer()
-            Button("Download") {
-                model.openUpdateDownload()
-            }
-            .buttonStyle(.plain)
-            .font(.system(size: 11.5, weight: .semibold))
+            Text(
+                model.isInstallingUpdate
+                    ? (model.updateStatusMessage ?? "Updating to v\(update.version)…")
+                    : model.updateFailed
+                        ? "Auto-update v\(update.version) failed"
+                        : "Update available: v\(update.version)"
+            )
+            .font(.system(size: 12, weight: .semibold))
             .foregroundColor(.white)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(Color(red: 0.25, green: 0.56, blue: 1.0), in: Capsule())
-            Button {
-                model.updateDismissed = true
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(Color.white.opacity(0.6))
-                    .padding(4)
+            .lineLimit(1)
+            Spacer()
+            if model.isInstallingUpdate {
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.7)
+                Text("Updating…")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.85))
+            } else {
+                if model.updateFailed {
+                    Button("Open Page") {
+                        model.openUpdateDownload()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+                }
+                Button(model.updateFailed ? "Retry" : "Update") {
+                    Task { await model.installAvailableUpdate() }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color(red: 0.25, green: 0.56, blue: 1.0), in: Capsule())
+                Button {
+                    model.updateDismissed = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(Color.white.opacity(0.6))
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
@@ -1648,11 +2124,18 @@ struct SettingsView: View {
                 Button(model.isCheckingUpdates ? "Checking…" : "Check for Updates") {
                     Task { await model.checkForUpdates(silent: false) }
                 }
-                .disabled(model.isCheckingUpdates)
+                .disabled(model.isCheckingUpdates || model.isInstallingUpdate)
 
                 if model.availableUpdate != nil {
-                    Button("Download Update") {
-                        model.openUpdateDownload()
+                    Button(model.isInstallingUpdate ? "Updating…" : "Install Update") {
+                        Task { await model.installAvailableUpdate() }
+                    }
+                    .disabled(model.isInstallingUpdate)
+
+                    if model.updateFailed {
+                        Button("Open Page") {
+                            model.openUpdateDownload()
+                        }
                     }
                 }
                 Spacer()

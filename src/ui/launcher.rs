@@ -10,11 +10,21 @@ use crate::{
             inspect_bluez_status, solicit_ancs_advertisement, spawn_bluez_ancs_loop, BluezAncsEvent,
         },
         linux_desktop::LinuxDesktopNotifier,
-        IosNotification, NotificationSettings,
+        IosNotification, NotificationCategory, NotificationEventKind, NotificationFlags,
+        NotificationSettings,
     },
     protocol::display_client::StreamBitratePreset,
     transport::device_scanner::TransportPreference,
-    ui::metal_renderer::MetalRenderer,
+    ui::{
+        metal_renderer::MetalRenderer,
+        tray::{
+            spawn_linux_tray, LinuxTrayHandle, TrayCommand, TrayEvent, TrayMenuState,
+            TrayNotificationSummary,
+        },
+    },
+    updater::{
+        check_github_updates, install_github_update, spawn_detached_relaunch, AvailableUpdate,
+    },
 };
 use ab_glyph_rasterizer::{point, Rasterizer};
 use anyhow::{Context, Result};
@@ -45,8 +55,6 @@ const SIDEBAR_WIDTH: f32 = 268.0;
 const OUTER_PAD: f32 = 18.0;
 const TOP_PAD: f32 = 20.0;
 const PANEL_GAP: f32 = 16.0;
-const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/arifianilhamnrr/iphone-mirror/releases/latest";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherSettings {
@@ -133,11 +141,22 @@ pub struct LauncherDevice {
     pub name: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
 }
 
 impl LauncherDevice {
     pub fn id(&self) -> String {
-        format!("{}-{}", self.udid, self.connection_type)
+        format!(
+            "{}-{}-{}",
+            self.platform.as_deref().unwrap_or("ios"),
+            self.udid,
+            self.connection_type
+        )
+    }
+
+    pub fn is_android(&self) -> bool {
+        self.platform.as_deref() == Some("android")
     }
 
     pub fn is_usb(&self) -> bool {
@@ -181,10 +200,15 @@ impl LauncherDevice {
                 return short.to_string();
             }
         }
-        if self.is_usb() {
-            "iPhone (USB)".to_string()
+        let base = if self.is_android() {
+            "Android"
         } else {
-            "iPhone (Wi-Fi)".to_string()
+            "iPhone"
+        };
+        if self.is_usb() {
+            format!("{base} (USB)")
+        } else {
+            format!("{base} (Wi-Fi)")
         }
     }
 
@@ -217,48 +241,6 @@ impl NearbyDevice {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AvailableUpdate {
-    pub version: String,
-    pub url: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    html_url: String,
-}
-
-pub fn parse_semver(tag: &str) -> Vec<u32> {
-    let cleaned = tag
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .split('-')
-        .next()
-        .unwrap_or("");
-    cleaned
-        .split('.')
-        .take(3)
-        .map(|part| part.parse::<u32>().unwrap_or(0))
-        .collect()
-}
-
-pub fn is_newer_version(remote_tag: &str, local_version: &str, local_is_beta: bool) -> bool {
-    let remote = parse_semver(remote_tag);
-    let local = parse_semver(local_version);
-    let count = remote.len().max(local.len()).max(3);
-    for i in 0..count {
-        let r = remote.get(i).copied().unwrap_or(0);
-        let l = local.get(i).copied().unwrap_or(0);
-        if r != l {
-            return r > l;
-        }
-    }
-    let lower = remote_tag.to_ascii_lowercase();
-    let remote_pre = lower.contains("beta") || lower.contains("alpha") || lower.contains("rc");
-    local_is_beta && !remote_pre
-}
-
 pub fn filter_devices_for_transport(
     devices: &[LauncherDevice],
     transport: TransportPreference,
@@ -289,7 +271,11 @@ pub fn filter_devices_for_transport(
             transport,
             TransportPreference::Auto | TransportPreference::Airplay
         ) {
-            let name_key = d.resolved_user_name().to_ascii_lowercase();
+            let name_key = format!(
+                "{}:{}",
+                d.platform.as_deref().unwrap_or("ios"),
+                d.resolved_user_name().to_ascii_lowercase()
+            );
             if !seen_names.insert(name_key) {
                 continue;
             }
@@ -310,6 +296,8 @@ enum LauncherEvent {
         result: Result<Option<AvailableUpdate>, String>,
         status: String,
     },
+    UpdateInstallProgress(String),
+    UpdateInstallFinished(Result<PathBuf, String>),
     BackendExited {
         exit_ok: bool,
         error_detail: Option<String>,
@@ -318,6 +306,7 @@ enum LauncherEvent {
     ScanRequested,
     BluezStatusUpdated(String),
     BluezAncs(BluezAncsEvent),
+    Tray(TrayEvent),
     StreamActive,
 }
 
@@ -338,11 +327,13 @@ enum HitAction {
     PrimaryAction,
     PairWifi,
     CheckOrOpenUpdate,
-    DownloadUpdate,
+    InstallUpdate,
+    OpenUpdateReleasePage,
     DismissUpdate,
     ToggleAutoConnect,
     ToggleAutoRotate,
     ToggleAutoCheckUpdates,
+    ToggleKeepInTray,
     SettingsCheckUpdates,
     SettingsSelectTransport(TransportPreference),
     SettingsSelectBitrate(StreamBitratePreset),
@@ -1352,8 +1343,9 @@ impl Canvas {
 // ============================================================================
 
 struct LauncherApp {
-    window: Option<Window>,
+    // Keep renderer declared before window so GPU/SHM resources drop while the surface is still alive.
     renderer: Option<MetalRenderer>,
+    window: Option<Window>,
     fonts: FontRenderer,
     proxy: EventLoopProxy<LauncherEvent>,
     settings: LauncherSettings,
@@ -1368,6 +1360,8 @@ struct LauncherApp {
     available_update: Option<AvailableUpdate>,
     update_dismissed: bool,
     is_checking_updates: bool,
+    is_installing_update: bool,
+    update_failed_open_fallback: bool,
     update_status_message: Option<String>,
     backend_running: bool,
     backend_cancel: Option<tokio::sync::oneshot::Sender<()>>,
@@ -1380,6 +1374,13 @@ struct LauncherApp {
     desktop_notifier: LinuxDesktopNotifier,
     notification_engine: Option<NotificationEngine>,
     notification_history: Vec<IosNotification>,
+    notifications_paused: bool,
+    unread_notification_count: usize,
+    tray_handle: Option<LinuxTrayHandle>,
+    tray_watcher_ready: bool,
+    background_started: bool,
+    hidden_in_tray: bool,
+    shown_tray_hint: bool,
     hovered_action: Option<HitAction>,
     hit_regions: Vec<HitRegion>,
     modifiers: ModifiersState,
@@ -1391,8 +1392,8 @@ impl LauncherApp {
         let settings = load_launcher_settings();
         let notification_engine = NotificationEngine::new(settings.notifications.clone()).ok();
         Self {
-            window: None,
             renderer: None,
+            window: None,
             fonts: FontRenderer::new(),
             proxy,
             settings,
@@ -1407,6 +1408,8 @@ impl LauncherApp {
             available_update: None,
             update_dismissed: false,
             is_checking_updates: false,
+            is_installing_update: false,
+            update_failed_open_fallback: false,
             update_status_message: None,
             backend_running: false,
             backend_cancel: None,
@@ -1419,11 +1422,154 @@ impl LauncherApp {
             desktop_notifier: LinuxDesktopNotifier::new(),
             notification_engine,
             notification_history: Vec::new(),
+            notifications_paused: false,
+            unread_notification_count: 0,
+            tray_handle: None,
+            tray_watcher_ready: false,
+            background_started: false,
+            hidden_in_tray: false,
+            shown_tray_hint: false,
             hovered_action: None,
             hit_regions: Vec::new(),
             modifiers: ModifiersState::default(),
             cursor_logical: None,
         }
+    }
+
+    fn tray_menu_state(&self) -> TrayMenuState {
+        let status_summary = if self.backend_running {
+            "Mirroring active".to_string()
+        } else if self.bluez_status.starts_with("ANCS active:") {
+            self.bluez_status.clone()
+        } else if self.settings.transport == TransportPreference::Airplay {
+            "AirPlay ready".to_string()
+        } else {
+            "Discovery active".to_string()
+        };
+        let can_start = self.settings.transport == TransportPreference::Airplay
+            || self.selected_device().is_some();
+        let recent_notifications = self
+            .notification_history
+            .iter()
+            .take(5)
+            .map(|n| TrayNotificationSummary {
+                uid: n.uid,
+                headline: format!("{} • {}", n.app_display_name, n.title),
+                bundle_id: n.app_bundle_id.clone(),
+            })
+            .collect();
+        TrayMenuState {
+            window_visible: self.window.is_some(),
+            backend_running: self.backend_running,
+            can_start,
+            notifications_paused: self.notifications_paused,
+            keep_in_tray: self.settings.notifications.keep_in_menu_bar,
+            status_summary,
+            unread_count: self.unread_notification_count,
+            recent_notifications,
+        }
+    }
+
+    fn sync_tray_state(&self) {
+        if let Some(handle) = &self.tray_handle {
+            handle.update(self.tray_menu_state());
+        }
+    }
+
+    fn create_launcher_window(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let attrs = Window::default_attributes()
+            .with_title("iPhone Mirror")
+            .with_inner_size(LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
+            .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
+        match event_loop.create_window(attrs) {
+            Ok(window) => match MetalRenderer::new(&window) {
+                Ok(renderer) => {
+                    self.renderer = Some(renderer);
+                    self.window = Some(window);
+                    true
+                }
+                Err(err) => {
+                    tracing::error!(%err, "Failed to initialize Linux launcher renderer");
+                    false
+                }
+            },
+            Err(err) => {
+                tracing::error!(%err, "Failed to create launcher window");
+                false
+            }
+        }
+    }
+
+    fn show_window(&mut self, event_loop: &ActiveEventLoop) {
+        self.hidden_in_tray = false;
+        self.unread_notification_count = 0;
+        if let Some(window) = &self.window {
+            window.set_visible(true);
+            window.focus_window();
+            self.request_redraw();
+        } else if self.create_launcher_window(event_loop) {
+            if let Some(window) = &self.window {
+                window.focus_window();
+            }
+            self.render();
+        }
+        self.sync_tray_state();
+    }
+
+    fn hide_to_tray(&mut self) {
+        self.hidden_in_tray = true;
+        self.show_settings = false;
+        // Drop renderer BEFORE window so Wayland/X11 handles remain valid during buffer teardown.
+        self.renderer = None;
+        self.window = None;
+        self.hovered_action = None;
+        self.hit_regions.clear();
+        self.cursor_logical = None;
+        if !self.shown_tray_hint {
+            self.shown_tray_hint = true;
+            let notice = IosNotification {
+                uid: 0,
+                event_kind: NotificationEventKind::Added,
+                flags: NotificationFlags {
+                    silent: true,
+                    ..Default::default()
+                },
+                category: NotificationCategory::Other,
+                app_bundle_id: "id.web.projectar.iphone-mirror".to_string(),
+                app_display_name: "iPhone Mirror".to_string(),
+                title: "Running in system tray".to_string(),
+                subtitle: None,
+                body: "Click the tray icon anytime to reopen.".to_string(),
+                date: None,
+                positive_label: None,
+                negative_label: None,
+                icon_png_path: None,
+            };
+            self.desktop_notifier.deliver(&notice);
+        }
+        self.sync_tray_state();
+    }
+
+    fn open_bundle_from_tray(&mut self, event_loop: &ActiveEventLoop, bundle_id: String) {
+        if self.backend_running {
+            if let Ok(exe) = env::current_exe() {
+                let udid = self.selected_device().map(|d| d.udid);
+                tokio::spawn(async move {
+                    let mut cmd = tokio::process::Command::new(exe);
+                    cmd.arg("launch-app");
+                    if let Some(u) = udid {
+                        cmd.args(["--udid", &u]);
+                    }
+                    cmd.arg(bundle_id);
+                    cmd.stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    let _ = cmd.status().await;
+                });
+            }
+            return;
+        }
+        self.show_window(event_loop);
     }
 
     fn refresh_bluez_status(&self) {
@@ -1444,6 +1590,7 @@ impl LauncherApp {
                 std::time::Instant::now(),
             );
         }
+        self.sync_tray_state();
     }
 
     fn send_test_notification(&mut self) {
@@ -1457,6 +1604,7 @@ impl LauncherApp {
     }
 
     fn process_daemon_outputs(&mut self, msgs: Vec<DaemonToHostMessage>) {
+        let mut tray_dirty = false;
         for msg in msgs {
             match msg {
                 DaemonToHostMessage::WriteControlPoint { bytes_b64 } => {
@@ -1465,7 +1613,13 @@ impl LauncherApp {
                     }
                 }
                 DaemonToHostMessage::DeliverNotification { notification } => {
-                    self.desktop_notifier.deliver(&notification);
+                    if !self.notifications_paused {
+                        self.desktop_notifier.deliver(&notification);
+                    }
+                    if self.window.is_none() {
+                        self.unread_notification_count =
+                            (self.unread_notification_count + 1).min(99);
+                    }
                     if !self.settings.notifications.forward_http_url.is_empty() {
                         let url = self.settings.notifications.forward_http_url.clone();
                         let tok = self.settings.notifications.forward_http_token.clone();
@@ -1480,6 +1634,7 @@ impl LauncherApp {
                     if self.notification_history.len() > 100 {
                         self.notification_history.truncate(100);
                     }
+                    tray_dirty = true;
                 }
                 DaemonToHostMessage::RecordHistoryOnly { notification } => {
                     self.notification_history
@@ -1488,16 +1643,22 @@ impl LauncherApp {
                     if self.notification_history.len() > 100 {
                         self.notification_history.truncate(100);
                     }
+                    tray_dirty = true;
                 }
                 DaemonToHostMessage::RetractNotification { uid } => {
                     self.desktop_notifier.retract(uid);
                     self.notification_history.retain(|n| n.uid != uid);
+                    tray_dirty = true;
                 }
                 DaemonToHostMessage::Status { message } => {
                     self.bluez_status = message;
+                    tray_dirty = true;
                 }
                 _ => {}
             }
+        }
+        if tray_dirty {
+            self.sync_tray_state();
         }
     }
 
@@ -1560,10 +1721,11 @@ impl LauncherApp {
     }
 
     fn trigger_update_check(&mut self, silent: bool) {
-        if self.is_checking_updates {
+        if self.is_checking_updates || self.is_installing_update {
             return;
         }
         self.is_checking_updates = true;
+        self.update_failed_open_fallback = false;
         if !silent {
             self.update_status_message = Some("Checking GitHub releases…".to_string());
         }
@@ -1576,6 +1738,31 @@ impl LauncherApp {
                 result,
                 status,
             });
+        });
+    }
+
+    fn trigger_update_install(&mut self) {
+        if self.is_installing_update {
+            return;
+        }
+        let Some(update) = self.available_update.clone() else {
+            return;
+        };
+        self.is_installing_update = true;
+        self.update_failed_open_fallback = false;
+        self.error = None;
+        self.update_status_message = Some(format!("Downloading v{}…", update.version));
+        self.request_redraw();
+        let proxy = self.proxy.clone();
+        tokio::spawn(async move {
+            let progress_proxy = proxy.clone();
+            let result = install_github_update(&update, true, move |msg| {
+                let _ = progress_proxy
+                    .send_event(LauncherEvent::UpdateInstallProgress(msg.to_string()));
+            })
+            .await
+            .map_err(|e| e.to_string());
+            let _ = proxy.send_event(LauncherEvent::UpdateInstallFinished(result));
         });
     }
 
@@ -1656,6 +1843,10 @@ impl LauncherApp {
             }
         } else if let Some(dev) = &selected {
             cmd.env("IPHONE_MIRROR_UDID", &dev.udid);
+            cmd.env(
+                "IPHONE_MIRROR_PLATFORM",
+                if dev.is_android() { "android" } else { "ios" },
+            );
             cmd.env(
                 "IPHONE_MIRROR_TRANSPORT",
                 if dev.is_network() { "wifi" } else { "usb" },
@@ -1808,6 +1999,8 @@ impl LauncherApp {
             }
             HitAction::ClearNotifications => {
                 self.notification_history.clear();
+                self.unread_notification_count = 0;
+                self.sync_tray_state();
             }
             HitAction::SelectMode(mode) => {
                 self.settings.transport = mode;
@@ -1816,9 +2009,11 @@ impl LauncherApp {
                 if mode == TransportPreference::Airplay {
                     self.error = None;
                 }
+                self.sync_tray_state();
             }
             HitAction::SelectDevice(id) => {
                 self.selected_id = Some(id);
+                self.sync_tray_state();
             }
             HitAction::PrimaryAction => {
                 if self.backend_running {
@@ -1826,25 +2021,32 @@ impl LauncherApp {
                 } else {
                     self.start_mirror_session();
                 }
+                self.sync_tray_state();
             }
             HitAction::PairWifi => {
-                if let Some(dev) = self.devices.iter().find(|d| d.is_usb()).cloned() {
+                if let Some(dev) = self
+                    .selected_device()
+                    .filter(LauncherDevice::is_usb)
+                    .or_else(|| self.devices.iter().find(|d| d.is_usb()).cloned())
+                {
                     self.start_pair_wifi(dev.udid);
                 } else {
                     self.error = Some(
-                        "Connect your iPhone via USB cable first, then click Pair Wi-Fi via USB."
-                            .to_string(),
+                        "Connect your iPhone or Android phone via USB cable first.".to_string(),
                     );
                 }
             }
             HitAction::CheckOrOpenUpdate => {
                 if self.available_update.is_some() {
-                    self.open_update_url();
+                    self.trigger_update_install();
                 } else {
                     self.trigger_update_check(false);
                 }
             }
-            HitAction::DownloadUpdate => {
+            HitAction::InstallUpdate => {
+                self.trigger_update_install();
+            }
+            HitAction::OpenUpdateReleasePage => {
                 self.open_update_url();
             }
             HitAction::DismissUpdate => {
@@ -1861,6 +2063,11 @@ impl LauncherApp {
             HitAction::ToggleAutoCheckUpdates => {
                 self.settings.auto_check_updates = !self.settings.auto_check_updates;
                 save_launcher_settings(&self.settings);
+            }
+            HitAction::ToggleKeepInTray => {
+                self.settings.notifications.keep_in_menu_bar =
+                    !self.settings.notifications.keep_in_menu_bar;
+                self.sync_notification_settings();
             }
             HitAction::SettingsCheckUpdates => {
                 self.trigger_update_check(false);
@@ -2360,10 +2567,13 @@ impl LauncherApp {
             ColorRgba::white(0.42),
         );
 
-        let upd_label = self
-            .available_update
-            .as_ref()
-            .map(|u| format!("v{}", u.version));
+        let upd_label = if self.is_installing_update {
+            Some("Updating…".to_string())
+        } else {
+            self.available_update
+                .as_ref()
+                .map(|u| format!("v{}", u.version))
+        };
         let pill_w = if let Some(lbl) = &upd_label {
             self.fonts.measure_text(lbl, 10.0, true) + 26.0
         } else {
@@ -2382,7 +2592,11 @@ impl LauncherApp {
             upd_rect.x + 14.0,
             upd_rect.y + 12.0,
             4.5,
-            ColorRgba::white(if self.is_checking_updates { 0.45 } else { 0.85 }),
+            ColorRgba::white(if self.is_checking_updates || self.is_installing_update {
+                0.45
+            } else {
+                0.85
+            }),
         );
         if let Some(lbl) = &upd_label {
             c.draw_text(
@@ -2395,10 +2609,12 @@ impl LauncherApp {
                 ColorRgba::white(0.98),
             );
         }
-        self.hit_regions.push(HitRegion {
-            rect: upd_rect,
-            action: HitAction::CheckOrOpenUpdate,
-        });
+        if !self.is_installing_update {
+            self.hit_regions.push(HitRegion {
+                rect: upd_rect,
+                action: HitAction::CheckOrOpenUpdate,
+            });
+        }
     }
 
     fn draw_stage(&mut self, c: &mut Canvas, panel: Rect) {
@@ -2419,10 +2635,33 @@ impl LauncherApp {
                     5.0,
                     ColorRgba::rgb(0.48, 0.80, 1.0),
                 );
-                let msg = format!("Update available: v{}", update.version);
+                let msg = if self.is_installing_update {
+                    self.update_status_message
+                        .clone()
+                        .unwrap_or_else(|| format!("Updating to v{}…", update.version))
+                } else if self.update_failed_open_fallback {
+                    format!(
+                        "Update v{} failed — retry or open release page",
+                        update.version
+                    )
+                } else {
+                    format!("Update available: v{}", update.version)
+                };
+                let reserve_right =
+                    if self.update_failed_open_fallback && !self.is_installing_update {
+                        188.0
+                    } else {
+                        128.0
+                    };
+                let trunc_msg = self.fonts.truncate_to_width(
+                    &msg,
+                    12.0,
+                    true,
+                    (banner.w - 36.0 - reserve_right).max(80.0),
+                );
                 c.draw_text(
                     &mut self.fonts,
-                    &msg,
+                    &trunc_msg,
                     banner.x + 30.0,
                     banner.y + 10.0,
                     12.0,
@@ -2430,38 +2669,100 @@ impl LauncherApp {
                     ColorRgba::white(0.96),
                 );
 
-                let close_rect = Rect::new(banner.x + banner.w - 28.0, banner.y + 6.0, 22.0, 24.0);
-                c.draw_icon_close(
-                    close_rect.x + 11.0,
-                    close_rect.y + 12.0,
-                    4.0,
-                    ColorRgba::white(0.65),
-                );
-                self.hit_regions.push(HitRegion {
-                    rect: close_rect,
-                    action: HitAction::DismissUpdate,
-                });
+                if !self.is_installing_update {
+                    let close_rect =
+                        Rect::new(banner.x + banner.w - 28.0, banner.y + 6.0, 22.0, 24.0);
+                    c.draw_icon_close(
+                        close_rect.x + 11.0,
+                        close_rect.y + 12.0,
+                        4.0,
+                        ColorRgba::white(0.65),
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: close_rect,
+                        action: HitAction::DismissUpdate,
+                    });
+                }
 
-                let dl_rect = Rect::new(banner.x + banner.w - 114.0, banner.y + 6.0, 78.0, 24.0);
-                let dl_hover = self.hovered_action == Some(HitAction::DownloadUpdate);
-                c.fill_rounded_rect(
-                    dl_rect,
-                    12.0,
-                    ColorRgba::rgba(0.25, 0.56, 1.0, if dl_hover { 1.0 } else { 0.85 }),
-                );
-                c.draw_text_centered(
-                    &mut self.fonts,
-                    "Download",
-                    dl_rect.x + dl_rect.w * 0.5,
-                    dl_rect.y + 5.0,
-                    11.2,
-                    true,
-                    ColorRgba::white(0.98),
-                );
-                self.hit_regions.push(HitRegion {
-                    rect: dl_rect,
-                    action: HitAction::DownloadUpdate,
-                });
+                if self.is_installing_update {
+                    let badge = Rect::new(banner.x + banner.w - 102.0, banner.y + 6.0, 90.0, 24.0);
+                    c.fill_rounded_rect(badge, 12.0, ColorRgba::rgba(0.25, 0.56, 1.0, 0.45));
+                    c.draw_text_centered(
+                        &mut self.fonts,
+                        "Updating…",
+                        badge.x + badge.w * 0.5,
+                        badge.y + 5.0,
+                        11.2,
+                        true,
+                        ColorRgba::white(0.92),
+                    );
+                } else if self.update_failed_open_fallback {
+                    let open_rect =
+                        Rect::new(banner.x + banner.w - 118.0, banner.y + 6.0, 84.0, 24.0);
+                    let open_hover = self.hovered_action == Some(HitAction::OpenUpdateReleasePage);
+                    c.fill_rounded_rect(
+                        open_rect,
+                        12.0,
+                        ColorRgba::white(if open_hover { 0.22 } else { 0.12 }),
+                    );
+                    c.draw_text_centered(
+                        &mut self.fonts,
+                        "Open Page",
+                        open_rect.x + open_rect.w * 0.5,
+                        open_rect.y + 5.0,
+                        11.0,
+                        true,
+                        ColorRgba::white(0.95),
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: open_rect,
+                        action: HitAction::OpenUpdateReleasePage,
+                    });
+
+                    let retry_rect =
+                        Rect::new(banner.x + banner.w - 180.0, banner.y + 6.0, 56.0, 24.0);
+                    let retry_hover = self.hovered_action == Some(HitAction::InstallUpdate);
+                    c.fill_rounded_rect(
+                        retry_rect,
+                        12.0,
+                        ColorRgba::rgba(0.25, 0.56, 1.0, if retry_hover { 1.0 } else { 0.85 }),
+                    );
+                    c.draw_text_centered(
+                        &mut self.fonts,
+                        "Retry",
+                        retry_rect.x + retry_rect.w * 0.5,
+                        retry_rect.y + 5.0,
+                        11.0,
+                        true,
+                        ColorRgba::white(0.98),
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: retry_rect,
+                        action: HitAction::InstallUpdate,
+                    });
+                } else {
+                    let dl_rect =
+                        Rect::new(banner.x + banner.w - 114.0, banner.y + 6.0, 78.0, 24.0);
+                    let dl_hover = self.hovered_action == Some(HitAction::InstallUpdate);
+                    c.fill_rounded_rect(
+                        dl_rect,
+                        12.0,
+                        ColorRgba::rgba(0.25, 0.56, 1.0, if dl_hover { 1.0 } else { 0.85 }),
+                    );
+                    c.draw_text_centered(
+                        &mut self.fonts,
+                        "Update",
+                        dl_rect.x + dl_rect.w * 0.5,
+                        dl_rect.y + 5.0,
+                        11.2,
+                        true,
+                        ColorRgba::white(0.98),
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: dl_rect,
+                        action: HitAction::InstallUpdate,
+                    });
+                }
             }
         }
 
@@ -2545,7 +2846,12 @@ impl LauncherApp {
                 true,
                 ColorRgba::white(0.98),
             );
-            let sub = format!("{} · {} HEVC", dev.display_name(), dev.connection_label());
+            let codec_label = if dev.is_android() { "H.264" } else { "HEVC" };
+            let sub = format!(
+                "{} · {} {codec_label}",
+                dev.display_name(),
+                dev.connection_label()
+            );
             let sub_trunc = self.fonts.truncate_to_width(&sub, 12.8, false, iw);
             c.draw_text_centered(
                 &mut self.fonts,
@@ -2615,14 +2921,14 @@ impl LauncherApp {
             );
             c.draw_text_centered(
                 &mut self.fonts,
-                "Connect an iPhone",
+                "Connect a Phone",
                 cx,
                 stage_cy - 8.0,
                 24.0,
                 true,
                 ColorRgba::white(0.98),
             );
-            let desc = "Plug in USB for the lowest latency, use paired Wi-Fi, or switch the mode selector to AirPlay.";
+            let desc = "Plug in an iPhone or Android (USB Debugging), use paired Wi-Fi, or switch to AirPlay.";
             let lines = self.fonts.wrap_lines(desc, 13.0, false, iw.min(390.0));
             for (i, line) in lines.iter().enumerate() {
                 c.draw_text_centered(
@@ -2965,7 +3271,7 @@ impl LauncherApp {
         self.hit_regions.clear();
 
         let mw = 486.0_f32.min(lw - 40.0);
-        let mh = 456.0_f32.min(lh - 32.0);
+        let mh = 484.0_f32.min(lh - 20.0);
         let modal = Rect::new((lw - mw) * 0.5, (lh - mh) * 0.5, mw, mh);
         c.draw_glass_surface(modal, 20.0, 0.09);
 
@@ -3181,10 +3487,15 @@ impl LauncherApp {
                 self.settings.auto_check_updates,
                 HitAction::ToggleAutoCheckUpdates,
             ),
+            (
+                "Keep running in system tray when closed",
+                self.settings.notifications.keep_in_menu_bar,
+                HitAction::ToggleKeepInTray,
+            ),
         ];
         for (label, enabled, action) in toggles {
-            let row = Rect::new(ix, y, iw, 30.0);
-            let box_rect = Rect::new(ix, y + 6.0, 18.0, 18.0);
+            let row = Rect::new(ix, y, iw, 28.0);
+            let box_rect = Rect::new(ix, y + 5.0, 18.0, 18.0);
             c.fill_rounded_rect(
                 box_rect,
                 5.0,
@@ -3207,17 +3518,17 @@ impl LauncherApp {
                 &mut self.fonts,
                 label,
                 ix + 28.0,
-                y + 7.0,
-                12.2,
+                y + 6.0,
+                12.0,
                 false,
                 ColorRgba::white(0.92),
             );
             self.hit_regions.push(HitRegion { rect: row, action });
-            y += 34.0;
+            y += 31.0;
         }
 
         y += 12.0;
-        let check_btn = Rect::new(ix, y, 134.0, 30.0);
+        let check_btn = Rect::new(ix, y, 124.0, 30.0);
         c.fill_rounded_rect(check_btn, 9.0, ColorRgba::white(0.10));
         c.stroke_rounded_rect(check_btn, 9.0, 1.0, ColorRgba::white(0.20));
         c.draw_text_centered(
@@ -3225,33 +3536,81 @@ impl LauncherApp {
             if self.is_checking_updates {
                 "Checking…"
             } else {
-                "Check for Updates"
+                "Check Updates"
             },
             check_btn.x + check_btn.w * 0.5,
             check_btn.y + 8.0,
-            11.5,
+            11.3,
             true,
-            ColorRgba::white(0.95),
+            ColorRgba::white(if self.is_installing_update { 0.5 } else { 0.95 }),
         );
-        self.hit_regions.push(HitRegion {
-            rect: check_btn,
-            action: HitAction::SettingsCheckUpdates,
-        });
+        if !self.is_checking_updates && !self.is_installing_update {
+            self.hit_regions.push(HitRegion {
+                rect: check_btn,
+                action: HitAction::SettingsCheckUpdates,
+            });
+        }
 
+        let mut msg_x = ix + 134.0;
+        if let Some(update) = &self.available_update {
+            let install_btn = Rect::new(msg_x, y, 86.0, 30.0);
+            let hover = self.hovered_action == Some(HitAction::InstallUpdate);
+            c.fill_rounded_rect(
+                install_btn,
+                9.0,
+                ColorRgba::rgba(
+                    0.24,
+                    0.55,
+                    1.0,
+                    if self.is_installing_update {
+                        0.45
+                    } else if hover {
+                        1.0
+                    } else {
+                        0.85
+                    },
+                ),
+            );
+            c.stroke_rounded_rect(install_btn, 9.0, 1.0, ColorRgba::white(0.28));
+            let lbl = if self.is_installing_update {
+                "Updating…".to_string()
+            } else {
+                format!("Install {}", update.version)
+            };
+            let trunc_lbl = self.fonts.truncate_to_width(&lbl, 11.0, true, 78.0);
+            c.draw_text_centered(
+                &mut self.fonts,
+                &trunc_lbl,
+                install_btn.x + install_btn.w * 0.5,
+                install_btn.y + 8.0,
+                11.0,
+                true,
+                ColorRgba::white(0.98),
+            );
+            if !self.is_installing_update {
+                self.hit_regions.push(HitRegion {
+                    rect: install_btn,
+                    action: HitAction::InstallUpdate,
+                });
+            }
+            msg_x += 94.0;
+        }
+
+        let done_btn = Rect::new(ix + iw - 70.0, y, 70.0, 30.0);
         if let Some(msg) = &self.update_status_message {
-            let trunc = self.fonts.truncate_to_width(msg, 11.0, false, iw - 220.0);
+            let avail_w = (done_btn.x - msg_x - 8.0).max(40.0);
+            let trunc = self.fonts.truncate_to_width(msg, 10.8, false, avail_w);
             c.draw_text(
                 &mut self.fonts,
                 &trunc,
-                ix + 146.0,
-                y + 8.0,
-                11.0,
+                msg_x,
+                y + 8.5,
+                10.8,
                 false,
                 ColorRgba::white(0.68),
             );
         }
 
-        let done_btn = Rect::new(ix + iw - 72.0, y, 72.0, 30.0);
         c.fill_rounded_rect(done_btn, 9.0, ColorRgba::rgba(0.24, 0.55, 1.0, 0.85));
         c.stroke_rounded_rect(done_btn, 9.0, 1.0, ColorRgba::white(0.32));
         c.draw_text_centered(
@@ -3292,61 +3651,67 @@ impl LauncherApp {
 impl ApplicationHandler<LauncherEvent> for LauncherApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         event_loop.set_control_flow(ControlFlow::Wait);
-        if self.window.is_some() {
-            return;
-        }
-        let attrs = Window::default_attributes()
-            .with_title("iPhone Mirror")
-            .with_inner_size(LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
-            .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
-        match event_loop.create_window(attrs) {
-            Ok(window) => match MetalRenderer::new(&window) {
-                Ok(renderer) => {
-                    self.renderer = Some(renderer);
-                    self.window = Some(window);
-                    self.trigger_scan(false);
-                    if self.settings.auto_check_updates {
-                        self.trigger_update_check(true);
-                    }
-                    let scan_proxy = self.proxy.clone();
-                    tokio::spawn(async move {
-                        let mut interval = tokio::time::interval(Duration::from_secs(4));
-                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        interval.tick().await;
-                        loop {
-                            interval.tick().await;
-                            if scan_proxy.send_event(LauncherEvent::ScanRequested).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    if self.settings.notifications.enabled {
-                        let ancs_proxy = self.proxy.clone();
-                        let (ancs_tx, mut ancs_rx) = tokio::sync::mpsc::unbounded_channel();
-                        spawn_bluez_ancs_loop(ancs_tx);
-                        tokio::spawn(async move {
-                            while let Some(ev) = ancs_rx.recv().await {
-                                if ancs_proxy.send_event(LauncherEvent::BluezAncs(ev)).is_err() {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                    self.render();
-                }
-                Err(err) => {
-                    tracing::error!(%err, "Failed to initialize Linux launcher renderer");
-                    event_loop.exit();
-                }
-            },
-            Err(err) => {
-                tracing::error!(%err, "Failed to create launcher window");
+        if !self.background_started {
+            self.background_started = true;
+            if !self.create_launcher_window(event_loop) {
                 event_loop.exit();
+                return;
             }
+
+            self.trigger_scan(false);
+            if self.settings.auto_check_updates {
+                self.trigger_update_check(true);
+            }
+
+            let scan_proxy = self.proxy.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(4));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    if scan_proxy.send_event(LauncherEvent::ScanRequested).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            if self.settings.notifications.enabled {
+                let ancs_proxy = self.proxy.clone();
+                let (ancs_tx, mut ancs_rx) = tokio::sync::mpsc::unbounded_channel();
+                spawn_bluez_ancs_loop(ancs_tx);
+                tokio::spawn(async move {
+                    while let Some(ev) = ancs_rx.recv().await {
+                        if ancs_proxy.send_event(LauncherEvent::BluezAncs(ev)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+
+            let tray_proxy = self.proxy.clone();
+            let (tray_tx, mut tray_rx) = tokio::sync::mpsc::unbounded_channel();
+            self.tray_handle = Some(spawn_linux_tray(self.tray_menu_state(), tray_tx));
+            tokio::spawn(async move {
+                while let Some(ev) = tray_rx.recv().await {
+                    if tray_proxy.send_event(LauncherEvent::Tray(ev)).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            self.sync_tray_state();
+            self.render();
+        } else if self.window.is_none()
+            && !self.hidden_in_tray
+            && self.create_launcher_window(event_loop)
+        {
+            self.sync_tray_state();
+            self.render();
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: LauncherEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: LauncherEvent) {
         match event {
             LauncherEvent::ScanRequested => self.trigger_scan(false),
             LauncherEvent::DevicesScanned { manual, result } => {
@@ -3386,6 +3751,7 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                         }
                     }
                 }
+                self.sync_tray_state();
                 self.request_redraw();
             }
             LauncherEvent::NearbyScanned(nearby) => {
@@ -3404,10 +3770,12 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                     Ok(Some(update)) => {
                         self.available_update = Some(update);
                         self.update_dismissed = false;
+                        self.update_failed_open_fallback = false;
                         self.update_status_message = Some(status);
                     }
                     Ok(None) => {
                         self.available_update = None;
+                        self.update_failed_open_fallback = false;
                         if !silent {
                             self.update_status_message = Some(status);
                         }
@@ -3416,6 +3784,39 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                         if !silent {
                             self.update_status_message = Some(msg);
                         }
+                    }
+                }
+                self.request_redraw();
+            }
+            LauncherEvent::UpdateInstallProgress(msg) => {
+                self.update_status_message = Some(msg);
+                self.request_redraw();
+            }
+            LauncherEvent::UpdateInstallFinished(res) => {
+                self.is_installing_update = false;
+                match res {
+                    Ok(relaunch_path) => {
+                        self.update_status_message = Some("Restarting…".to_string());
+                        self.stop_mirror_session();
+                        self.renderer = None;
+                        self.window = None;
+                        match spawn_detached_relaunch(&relaunch_path) {
+                            Ok(()) => {
+                                event_loop.exit();
+                            }
+                            Err(err) => {
+                                self.error = Some(format!(
+                                    "Update installed, but automatic restart failed: {err}. Please reopen iPhone Mirror."
+                                ));
+                                self.update_status_message =
+                                    Some("Installed! Please restart manually.".to_string());
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.update_failed_open_fallback = true;
+                        self.update_status_message = Some(err.clone());
+                        self.error = Some(err);
                     }
                 }
                 self.request_redraw();
@@ -3434,7 +3835,11 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                     self.error = Some(error_detail.unwrap_or_else(|| {
                         "The mirror session ended. Keep the iPhone unlocked, trusted, and on the same network, then reconnect.".to_string()
                     }));
+                    if self.window.is_none() {
+                        self.show_window(event_loop);
+                    }
                 }
+                self.sync_tray_state();
                 self.request_redraw();
             }
             LauncherEvent::PairFinished(res) => {
@@ -3455,6 +3860,7 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
             LauncherEvent::BluezStatusUpdated(detail) => {
                 if !self.bluez_status.starts_with("ANCS active:") {
                     self.bluez_status = detail;
+                    self.sync_tray_state();
                     self.request_redraw();
                 }
             }
@@ -3474,6 +3880,7 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                                 now,
                             );
                         }
+                        self.sync_tray_state();
                     }
                     BluezAncsEvent::Disconnected { reason } => {
                         self.bluez_cp_tx = None;
@@ -3484,6 +3891,7 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                                 now,
                             );
                         }
+                        self.sync_tray_state();
                     }
                     BluezAncsEvent::CommandChannelReady(tx) => {
                         self.bluez_cp_tx = Some(tx);
@@ -3503,9 +3911,64 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                 }
                 self.request_redraw();
             }
+            LauncherEvent::Tray(ev) => match ev {
+                TrayEvent::WatcherReady(ready) => {
+                    self.tray_watcher_ready = ready;
+                    self.sync_tray_state();
+                }
+                TrayEvent::Command(cmd) => match cmd {
+                    TrayCommand::ToggleWindow => {
+                        if self.window.is_some() {
+                            self.hide_to_tray();
+                        } else {
+                            self.show_window(event_loop);
+                        }
+                    }
+                    TrayCommand::ShowWindow => {
+                        self.show_window(event_loop);
+                    }
+                    TrayCommand::ToggleMirroring => {
+                        if self.backend_running {
+                            self.stop_mirror_session();
+                            self.sync_tray_state();
+                        } else if self.settings.transport == TransportPreference::Airplay
+                            || self.selected_device().is_some()
+                        {
+                            self.start_mirror_session();
+                            self.sync_tray_state();
+                        } else {
+                            self.show_window(event_loop);
+                        }
+                    }
+                    TrayCommand::TogglePauseNotifications => {
+                        self.notifications_paused = !self.notifications_paused;
+                        self.sync_tray_state();
+                        self.request_redraw();
+                    }
+                    TrayCommand::SendTestNotification => {
+                        self.send_test_notification();
+                    }
+                    TrayCommand::ToggleKeepInTray => {
+                        self.settings.notifications.keep_in_menu_bar =
+                            !self.settings.notifications.keep_in_menu_bar;
+                        self.sync_notification_settings();
+                        self.request_redraw();
+                    }
+                    TrayCommand::OpenNotificationBundle(bundle_id) => {
+                        self.open_bundle_from_tray(event_loop, bundle_id);
+                    }
+                    TrayCommand::Quit => {
+                        self.stop_mirror_session();
+                        self.renderer = None;
+                        self.window = None;
+                        event_loop.exit();
+                    }
+                },
+            },
             LauncherEvent::StreamActive => {
                 if self.backend_running {
                     self.status_notice = Some("Mirror session active".to_string());
+                    self.sync_tray_state();
                     self.request_redraw();
                 }
             }
@@ -3520,8 +3983,14 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                self.stop_mirror_session();
-                event_loop.exit();
+                if self.settings.notifications.keep_in_menu_bar && self.tray_watcher_ready {
+                    self.hide_to_tray();
+                } else {
+                    self.stop_mirror_session();
+                    self.renderer = None;
+                    self.window = None;
+                    event_loop.exit();
+                }
             }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &self.renderer {
@@ -3680,64 +4149,6 @@ async fn scan_nearby_avahi() -> Vec<NearbyDevice> {
     found
 }
 
-async fn check_github_updates() -> (Result<Option<AvailableUpdate>, String>, String) {
-    let output = match tokio::process::Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "10",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: iphone-mirror",
-            GITHUB_RELEASES_API,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-    {
-        Ok(out) => out,
-        Err(_) => {
-            return (
-                Err("Update check failed. Check your internet connection.".to_string()),
-                "Update check failed.".to_string(),
-            )
-        }
-    };
-    if !output.status.success() {
-        return (
-            Err("Update check failed. Check your internet connection.".to_string()),
-            "Could not check updates.".to_string(),
-        );
-    }
-    let Ok(release) = serde_json::from_slice::<GitHubRelease>(&output.stdout) else {
-        return (
-            Err("Could not parse GitHub release response.".to_string()),
-            "Invalid release response.".to_string(),
-        );
-    };
-    let current = env!("CARGO_PKG_VERSION");
-    let local_beta = current.to_ascii_lowercase().contains("beta");
-    let clean_remote = release
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_string();
-    if is_newer_version(&release.tag_name, current, local_beta) {
-        let msg = format!("Update available: v{clean_remote}");
-        (
-            Ok(Some(AvailableUpdate {
-                version: clean_remote,
-                url: release.html_url,
-            })),
-            msg,
-        )
-    } else {
-        (Ok(None), format!("You're up to date (v{current})."))
-    }
-}
-
 async fn run_pair_subcommand(udid: &str) -> Result<String, String> {
     let exe = env::current_exe().map_err(|e| format!("Failed to find executable: {e}"))?;
     let output = tokio::process::Command::new(exe)
@@ -3765,6 +4176,7 @@ async fn run_pair_subcommand(udid: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::updater::is_newer_version;
 
     fn sample_device(
         udid: &str,
@@ -3780,6 +4192,7 @@ mod tests {
             port: None,
             name: name.map(str::to_string),
             model: model.map(str::to_string),
+            platform: None,
         }
     }
 

@@ -2,12 +2,12 @@
 
 Native iPhone screen mirroring for **macOS** and **Linux (Wayland & X11)**, written in Rust.
 
-- Version: **0.5.2**
+- Version: **0.6.0**
 - Hosts:
   - **macOS 12 Monterey** or newer (tested up to macOS 26 Tahoe, `x86_64`)
   - **Linux (`x86_64`, glibc >= 2.35)** — officially supported for general desktop users on both **Wayland** (GNOME, KDE Plasma, Hyprland, Sway) and **X11** (XFCE, i3, Cinnamon, MATE) across Ubuntu 22.04+, Pop!_OS 22.04/24.04+, Debian 12+, Linux Mint 21+, Fedora, Arch/CachyOS, and openSUSE via runtime dynamic loading (PipeWire / PulseAudio / ALSA audio)
 - Tested device: **iPhone SE on iOS 27.2.1**
-- Connections: **USB**, direct **Wi-Fi**, and optional **AirPlay (H.264)**
+- Connections: **USB**, direct **Wi-Fi**, optional **AirPlay (H.264)**, and **Android (USB / Wireless ADB)**
 - Status: stable
 
 > [!IMPORTANT]
@@ -70,6 +70,9 @@ Native iPhone screen mirroring for **macOS** and **Linux (Wayland & X11)**, writ
 - Accurate RTCP receiver reports (loss fraction, cumulative loss, jitter, LSR/DLSR).
 - Selectable audio backend (`IPHONE_MIRROR_AUDIO_BACKEND=audiounit|audioqueue`) and opt-in diagnostics (`IPHONE_MIRROR_AUDIO_DIAGNOSTICS=1`).
 - Native iPhone Notification Mirroring over Bluetooth LE ANCS (`UNUserNotificationCenter` + Menu Bar Agent on macOS; BlueZ + FreeDesktop Notifications on Linux) with cached app icons, click-to-open-app, two-way dismiss sync, privacy redaction, and optional local HTTP relay fallback.
+- Native **Android screen mirroring** over USB & Wireless ADB (`scrcpy-server` v5.0.1 H.264 video, 48 kHz stereo PCM audio, bidirectional touch/keyboard/back input & clipboard sync; `iphone-mirror android`).
+- **Linux System Tray & Minimize-to-Tray** (`StatusNotifierItem` + `dbusmenu` over D-Bus) so closing the launcher can keep the app running in the background.
+- **In-App Auto-Updater** (`iphone-mirror check-update` / `iphone-mirror update`) with GitHub Release checks and SHA-256 verification.
 
 ## Experimental features
 
@@ -78,7 +81,7 @@ Native iPhone screen mirroring for **macOS** and **Linux (Wayland & X11)**, writ
 ## Installation (macOS)
 
 1. Open the [Releases](https://github.com/arifianilhamnrr/iphone-mirror/releases) page.
-2. Download `iPhone-Mirror-v0.5.2-macOS-x86_64.dmg`.
+2. Download `iPhone-Mirror-v0.6.0-macOS-x86_64.dmg`.
 3. Open the DMG.
 4. Drag **iPhone Mirror.app** into **Applications**.
 5. Eject the DMG.
@@ -102,36 +105,36 @@ Linux support is intended for general desktop users. Release binaries are built 
 ### Option A: `.deb` (Ubuntu / Pop!_OS / Debian / Linux Mint)
 
 ```bash
-sudo apt install ./iphone-mirror_0.5.2_amd64.deb
+sudo apt install ./iphone-mirror_0.6.0_amd64.deb
 ```
 
 ### Option B: Portable `.AppImage` (Any Distro)
 
 ```bash
-chmod +x iPhone-Mirror-v0.5.2-x86_64.AppImage
-./iPhone-Mirror-v0.5.2-x86_64.AppImage
+chmod +x iPhone-Mirror-v0.6.0-x86_64.AppImage
+./iPhone-Mirror-v0.6.0-x86_64.AppImage
 ```
 
 ### Option C: `.rpm` (Fedora / RHEL / openSUSE)
 
 ```bash
-sudo dnf install ./iphone-mirror-0.5.2-1.x86_64.rpm
+sudo dnf install ./iphone-mirror-0.6.0-1.x86_64.rpm
 ```
 
 ### Option D: Universal `.tar.gz` Archive (`install.sh`)
 
 ```bash
-tar -xzf iPhone-Mirror-v0.5.2-linux-x86_64.tar.gz
-cd iPhone-Mirror-v0.5.2-linux-x86_64
+tar -xzf iPhone-Mirror-v0.6.0-linux-x86_64.tar.gz
+cd iPhone-Mirror-v0.6.0-linux-x86_64
 ./install.sh
 ```
 
 > [!NOTE]
-> **Runtime dependencies:** `usbmuxd` (USB iPhone discovery & tunnel), `avahi-daemon` & `avahi-utils` (Wi-Fi/AirPlay mDNS), `ffmpeg`, `wl-clipboard` or `xclip` (clipboard sync), `zenity` (file/save dialogs), `bluez` & `libnotify` (`ANCS` notifications), and PipeWire/PulseAudio/ALSA.
+> **Runtime dependencies:** `usbmuxd` (USB iOS discovery & tunnel), `avahi-daemon` & `avahi-utils` (Wi-Fi/AirPlay mDNS), `ffmpeg`, `wl-clipboard` or `xclip` (clipboard sync), `zenity` (file/save dialogs), `bluez` & `libnotify` (`ANCS` notifications), `adb` / `android-tools` (optional, for Android mirroring), and PipeWire/PulseAudio/ALSA.
 >
 > **Linux vs macOS differences:** Linux renders frames with the built-in pure-Rust launcher, `wl_shm`/`XPutImage` windowing, software NV12 bilinear scaling, `libav` decoding, and BlueZ/FreeDesktop ANCS notifications (whereas macOS uses the SwiftUI launcher, VideoToolbox, Metal, AudioToolbox, and CoreBluetooth). Drag-and-drop Finder file staging is macOS-specific, while CLI `iphone-mirror send-files` works cross-platform.
 
-Launch **iPhone Mirror** from your application menu (Auto, USB, Wi-Fi, and AirPlay in one launcher), or run `iphone-mirror`, `iphone-mirror airplay`, or `iphone-mirror check-update` in a terminal.
+Launch **iPhone Mirror** from your application menu (Auto, USB, Wi-Fi, AirPlay, and Android in one launcher), or run `iphone-mirror`, `iphone-mirror android`, `iphone-mirror airplay`, `iphone-mirror check-update`, or `iphone-mirror update` in a terminal.
 
 ## iPhone preparation
 
@@ -414,8 +417,8 @@ make package
 Generated artifacts:
 
 ```text
-dist/iPhone-Mirror-v0.5.2-macOS-x86_64.dmg
-dist/iPhone-Mirror-v0.5.2-macOS-x86_64.zip
+dist/iPhone-Mirror-v0.6.0-macOS-x86_64.dmg
+dist/iPhone-Mirror-v0.6.0-macOS-x86_64.zip
 dist/SHA256SUMS.txt
 ```
 
@@ -426,15 +429,17 @@ dist/SHA256SUMS.txt
 ```text
 src/
 ├── airplay/     # Optional AirPlay H.264 RTSP, FairPlay SAP v3, video/audio streams
-├── audio/       # AAC-ELD decoding, resampling, and AudioUnit/AudioQueue playback
-├── codec/       # VideoToolbox decoding and screenshots
+├── android/     # Native Android mirroring via ADB + scrcpy-server v5.0.1
+├── audio/       # AAC-ELD/PCM decoding, resampling, and AudioUnit/PipeWire/Pulse/ALSA playback
+├── codec/       # VideoToolbox/libav decoding and screenshots
 ├── input/       # Touch, keyboard, shortcuts, and clipboard
 ├── media/       # RTP parsing and HEVC depacketization
 ├── notifications/ # ANCS v1.1 protocol, storm guard, icon cache, relay, & Linux desktop/BlueZ
 ├── protocol/    # DisplayService negotiation and RTCP feedback
 ├── transfer/    # AFC staging, pasteboard publication, and file limits
 ├── transport/   # usbmuxd, CoreDeviceProxy, RSD, DDI, and Wi-Fi pairing
-├── ui/          # macOS window and Metal renderer
+├── ui/          # macOS Metal/Linux wl_shm+X11 renderers, Linux GUI launcher, & tray
+├── updater.rs   # GitHub Release check + SHA-256 verified auto-updater
 ├── lib.rs
 └── main.rs
 ```

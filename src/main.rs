@@ -12,6 +12,7 @@ use idevice::{
 };
 use iphone_mirror_rs::{
     airplay::AirPlayReceiver,
+    android::{adb as android_adb, bitrate_for_preset, run_android_session, AndroidInputCommand},
     audio::{
         jitter::AudioJitter,
         output::{
@@ -34,7 +35,10 @@ use iphone_mirror_rs::{
     notifications::{
         fallback_relay::run_stdio_daemon, icon_cache::IconCache, NotificationSettings,
     },
-    protocol::{display_client::DisplayClient, rtcp_stats::RtcpReportStats},
+    protocol::{
+        display_client::{DisplayClient, StreamBitratePreset},
+        rtcp_stats::RtcpReportStats,
+    },
     transfer::{
         afc::AfcTransfer,
         manager::{TransferCommand, TransferEvent, TransferManager},
@@ -61,6 +65,9 @@ enum Command {
     Mirror,
     MirrorDirect,
     Airplay,
+    Android {
+        serial: Option<String>,
+    },
     Devices {
         json: bool,
     },
@@ -89,6 +96,7 @@ enum Command {
         bundle_ids: Vec<String>,
     },
     CheckUpdate,
+    Update,
     Help,
 }
 
@@ -187,6 +195,7 @@ impl HardwareButton {
 }
 
 struct MirrorApp {
+    window_title: String,
     window: Option<winit::window::Window>,
     renderer: Option<MetalRenderer>,
     latest_frame: Arc<std::sync::Mutex<Option<DecodedFrame>>>,
@@ -240,7 +249,7 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
             return;
         }
         let attributes = winit::window::Window::default_attributes()
-            .with_title("iPhone Mirror")
+            .with_title(self.window_title.clone())
             .with_inner_size(winit::dpi::LogicalSize::new(420, 750))
             .with_min_inner_size(winit::dpi::LogicalSize::new(280, 500));
         match event_loop.create_window(attributes) {
@@ -870,8 +879,8 @@ impl MirrorApp {
     fn update_window_title(&self) {
         if let Some(window) = &self.window {
             let title = match &self.transfer_status {
-                Some(status) => format!("iPhone Mirror — {status}"),
-                None => "iPhone Mirror".to_string(),
+                Some(status) => format!("{} — {status}", self.window_title),
+                None => self.window_title.clone(),
             };
             window.set_title(&title);
         }
@@ -1245,6 +1254,18 @@ fn parse_command() -> Result<Command> {
             }
         }
         Some("airplay") => Ok(Command::Airplay),
+        Some("android") => {
+            let mut serial = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--serial" | "--udid" => {
+                        serial = Some(args.next().context("--serial requires a value")?);
+                    }
+                    other => serial = Some(other.to_string()),
+                }
+            }
+            Ok(Command::Android { serial })
+        }
         Some("devices") => {
             let json = args.any(|arg| arg == "--json");
             Ok(Command::Devices { json })
@@ -1333,6 +1354,7 @@ fn parse_command() -> Result<Command> {
             Ok(Command::FetchIcons { udid, bundle_ids })
         }
         Some("check-update") => Ok(Command::CheckUpdate),
+        Some("update") => Ok(Command::Update),
         Some("help" | "--help" | "-h") => Ok(Command::Help),
         Some(command) => anyhow::bail!("Unknown command: {command}. Run with --help for usage."),
     }
@@ -1345,6 +1367,7 @@ fn print_help() {
            iphone-mirror [launcher]\n  \
            iphone-mirror mirror [--direct]\n  \
            iphone-mirror airplay\n  \
+           iphone-mirror android [--serial <SERIAL>]\n  \
            iphone-mirror devices\n  \
            iphone-mirror diagnose [--udid <UDID>]\n  \
            iphone-mirror pair [--udid <UDID>]\n  \
@@ -1353,7 +1376,8 @@ fn print_help() {
            iphone-mirror notify-daemon\n  \
            iphone-mirror launch-app [--udid <UDID>] <bundle_id>\n  \
            iphone-mirror fetch-icons [--udid <UDID>] [<bundle_id>...]\n  \
-           iphone-mirror check-update\n"
+           iphone-mirror check-update\n  \
+           iphone-mirror update\n"
     );
 }
 
@@ -1388,6 +1412,9 @@ async fn main() -> Result<()> {
         }
         Command::MirrorDirect => supervise_mirror().await,
         Command::Airplay => run_airplay_mirror(load_settings()).await,
+        Command::Android { serial } => {
+            run_android_mirror(load_settings(), serial, StreamBitratePreset::from_env()).await
+        }
         Command::Devices { json } => list_devices(json).await,
         Command::Diagnose { udid } => diagnose(udid.as_deref()).await,
         Command::Pair { udid } => pair_device(udid.as_deref()).await,
@@ -1403,6 +1430,7 @@ async fn main() -> Result<()> {
             fetch_icons_command(udid.as_deref(), bundle_ids).await
         }
         Command::CheckUpdate => check_for_update().await,
+        Command::Update => install_cli_update().await,
         Command::Help => {
             print_help();
             Ok(())
@@ -1412,32 +1440,54 @@ async fn main() -> Result<()> {
 
 async fn check_for_update() -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
-    let output = tokio::process::Command::new("curl")
-        .args([
-            "-fsSL",
-            "-H",
-            "User-Agent: iphone-mirror",
-            "https://api.github.com/repos/arifianilhamnrr/iphone-mirror/releases/latest",
-        ])
-        .output()
-        .await
-        .context("Failed to execute curl to check GitHub releases")?;
-    if !output.status.success() {
-        anyhow::bail!("GitHub update check failed");
+    let (result, _) = iphone_mirror_rs::updater::check_github_updates().await;
+    match result {
+        Ok(Some(update)) => {
+            println!("Update available: v{} (current v{current})", update.version);
+            println!("Download: {}", update.url);
+            println!("Run `iphone-mirror update` to install automatically.");
+            Ok(())
+        }
+        Ok(None) => {
+            println!("Up to date (v{current})");
+            Ok(())
+        }
+        Err(err) => anyhow::bail!("{err}"),
     }
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    let latest_tag = json["tag_name"].as_str().unwrap_or(current);
-    let latest = latest_tag.trim_start_matches('v');
-    let url = json["html_url"]
-        .as_str()
-        .unwrap_or("https://github.com/arifianilhamnrr/iphone-mirror/releases/latest");
-    if latest != current {
-        println!("Update available: v{latest} (current v{current})");
-        println!("Download: {url}");
-    } else {
-        println!("Up to date (v{current})");
+}
+
+async fn install_cli_update() -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let current = env!("CARGO_PKG_VERSION");
+        println!("Checking GitHub releases (current v{current})...");
+        let (result, _) = iphone_mirror_rs::updater::check_github_updates().await;
+        match result {
+            Ok(Some(update)) => {
+                let target_ver = update.version.clone();
+                let updated_path =
+                    iphone_mirror_rs::updater::install_github_update(&update, false, |msg| {
+                        println!("{msg}");
+                    })
+                    .await?;
+                println!(
+                    "Successfully updated iPhone Mirror to v{target_ver} at {}",
+                    updated_path.display()
+                );
+                Ok(())
+            }
+            Ok(None) => {
+                println!("Already up to date (v{current}).");
+                Ok(())
+            }
+            Err(err) => anyhow::bail!("{err}"),
+        }
     }
-    Ok(())
+
+    #[cfg(target_os = "macos")]
+    {
+        anyhow::bail!("Please use the iPhone Mirror macOS launcher to auto-update the .app bundle.")
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -1453,6 +1503,8 @@ struct DeviceJson {
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platform: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -1616,6 +1668,7 @@ async fn list_devices(json: bool) -> Result<()> {
             port: None,
             name: meta.name,
             model: meta.model,
+            platform: Some("ios"),
         });
     }
 
@@ -1645,10 +1698,35 @@ async fn list_devices(json: bool) -> Result<()> {
                     port: Some(device.port),
                     name: Some(resolved_name),
                     model: resolved_model,
+                    platform: Some("ios"),
                 });
             }
         }
         Err(error) => debug!(%error, "Wi-Fi discovery failed"),
+    }
+
+    for android_dev in android_adb::discover_connected_devices().await {
+        let is_net = android_dev.is_network();
+        let name = android_dev.friendly_name();
+        let model = if is_net {
+            "Android · Wi-Fi ADB".to_string()
+        } else {
+            "Android · USB ADB".to_string()
+        };
+        devices.push(DeviceJson {
+            udid: android_dev.serial.clone(),
+            connection_type: if is_net { "network" } else { "usb" },
+            device_id: 0,
+            host: if is_net {
+                Some(android_dev.serial)
+            } else {
+                None
+            },
+            port: None,
+            name: Some(name),
+            model: Some(model),
+            platform: Some("android"),
+        });
     }
 
     if cache_dirty {
@@ -1660,17 +1738,21 @@ async fn list_devices(json: bool) -> Result<()> {
         return Ok(());
     }
     if devices.is_empty() {
-        println!("No connected iPhones found.");
+        println!("No connected devices found.");
         return Ok(());
     }
 
     for device in devices {
+        let platform = device.platform.unwrap_or("ios");
         match (device.host, device.port) {
             (Some(host), Some(port)) => {
-                println!("{}\t{}\t{host}:{port}", device.udid, device.connection_type)
+                println!(
+                    "{}\t{}\t{platform}\t{host}:{port}",
+                    device.udid, device.connection_type
+                )
             }
             _ => println!(
-                "{}\t{}\tdevice-id={}",
+                "{}\t{}\t{platform}\tdevice-id={}",
                 device.udid, device.connection_type, device.device_id
             ),
         }
@@ -1679,13 +1761,28 @@ async fn list_devices(json: bool) -> Result<()> {
 }
 
 async fn pair_device(udid: Option<&str>) -> Result<()> {
+    let adb_devices = android_adb::discover_connected_devices().await;
+    let is_android_request = udid.is_some_and(|u| adb_devices.iter().any(|d| d.serial == u))
+        || (udid.is_none()
+            && DeviceScanner::list_devices()
+                .await
+                .map(|v| v.is_empty())
+                .unwrap_or(true)
+            && adb_devices.iter().any(|d| !d.is_network()));
+
+    if is_android_request {
+        let msg = android_adb::pair_wireless_adb(udid).await?;
+        println!("{msg}");
+        return Ok(());
+    }
+
     let device = DeviceScanner::select_device(udid).await?;
     println!(
         "Pairing with {} over USB. Accept the prompt on the iPhone if it appears.",
         device.udid
     );
     wifi::pair_via_usb(&device.provider()).await?;
-    println!("Paired. Wi-Fi mirroring is now available for this Mac.");
+    println!("Paired. Wi-Fi mirroring is now available for this host.");
     Ok(())
 }
 
@@ -2073,6 +2170,10 @@ async fn run_mirror() -> Result<()> {
     };
     if settings.transport == TransportPreference::Airplay {
         return run_airplay_mirror(settings).await;
+    }
+    if env::var("IPHONE_MIRROR_PLATFORM").as_deref() == Ok("android") {
+        let serial = env::var("IPHONE_MIRROR_UDID").ok();
+        return run_android_mirror(settings, serial, StreamBitratePreset::from_env()).await;
     }
     let selected_udid = env::var("IPHONE_MIRROR_UDID").ok();
     let (usb_device, wifi_device) =
@@ -2994,6 +3095,7 @@ async fn run_mirror() -> Result<()> {
     });
 
     let mut app = MirrorApp {
+        window_title: "iPhone Mirror".to_string(),
         window: None,
         renderer: None,
         latest_frame,
@@ -3410,6 +3512,134 @@ async fn drain_airplay_inputs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_simple_mirror_app(
+    window_title: String,
+    latest_frame: Arc<std::sync::Mutex<Option<DecodedFrame>>>,
+    frame_pending: Arc<AtomicBool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    input_tx: tokio::sync::mpsc::UnboundedSender<InputCommand>,
+    button_tx: tokio::sync::mpsc::UnboundedSender<HardwareButton>,
+    audio_muted: Arc<AtomicBool>,
+    auto_rotate: bool,
+    clipboard_tx: tokio::sync::mpsc::UnboundedSender<ClipboardContent>,
+) -> MirrorApp {
+    MirrorApp {
+        window_title,
+        window: None,
+        renderer: None,
+        latest_frame,
+        frame_pending,
+        shutdown_tx,
+        frame_count: 0,
+        frame_size: None,
+        cursor_position: None,
+        touch_active: false,
+        scroll_active: false,
+        scroll_deadline: None,
+        scroll_started: false,
+        scroll_accum: (0.0, 0.0),
+        scroll_anchor: (u16::MAX / 2, u16::MAX / 2),
+        suppress_click_until: None,
+        last_touch_position: None,
+        input_tx,
+        button_tx,
+        audio_muted,
+        screenshot_requested: false,
+        always_on_top: false,
+        fullscreen: false,
+        auto_rotate,
+        rotation: DisplayRotation::Portrait,
+        manual_rotation_override: false,
+        frame_is_landscape: None,
+        pressed_keys: BTreeSet::new(),
+        modifiers: winit::keyboard::ModifiersState::empty(),
+        clipboard: SystemClipboard::new(),
+        clipboard_tx,
+        last_device_clipboard: None,
+        transfer_tx: None,
+        drop_candidates: Vec::new(),
+        drop_deadline: None,
+        transfer_status: None,
+        stream_error: None,
+        shutting_down: false,
+    }
+}
+
+fn spawn_frame_forwarder(
+    mut frame_rx: tokio::sync::mpsc::Receiver<DecodedFrame>,
+    proxy: winit::event_loop::EventLoopProxy<UiEvent>,
+) -> (Arc<std::sync::Mutex<Option<DecodedFrame>>>, Arc<AtomicBool>) {
+    let latest_frame: Arc<std::sync::Mutex<Option<DecodedFrame>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let frame_pending = Arc::new(AtomicBool::new(false));
+    let latest_frame_tx = latest_frame.clone();
+    let frame_pending_tx = frame_pending.clone();
+    tokio::spawn(async move {
+        while let Some(frame) = frame_rx.recv().await {
+            if let Ok(mut slot) = latest_frame_tx.lock() {
+                *slot = Some(frame);
+            }
+            if !frame_pending_tx.swap(true, Ordering::AcqRel)
+                && proxy.send_event(UiEvent::FrameReady).is_err()
+            {
+                break;
+            }
+        }
+    });
+    (latest_frame, frame_pending)
+}
+
+fn spawn_signal_shutdown(proxy: winit::event_loop::EventLoopProxy<UiEvent>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            if let Ok(mut terminate) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+                let _ = proxy.send_event(UiEvent::ShutdownRequested);
+            }
+        }
+    });
+}
+
+fn spawn_audio_mute_watcher(
+    audio_muted: Arc<AtomicBool>,
+    audio_mute: Arc<iphone_mirror_rs::audio::output::MuteState>,
+    audio_ring: Arc<iphone_mirror_rs::audio::ring_buffer::PcmRing>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    proxy: winit::event_loop::EventLoopProxy<UiEvent>,
+) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+        let mut was_muted = false;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let muted = audio_muted.load(Ordering::Relaxed);
+                    if muted != was_muted {
+                        audio_mute.set(muted);
+                        if !muted {
+                            audio_ring.clear();
+                        }
+                        was_muted = muted;
+                    }
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = proxy.send_event(UiEvent::ShutdownComplete);
+    });
+}
+
 async fn run_airplay_mirror(settings: AppSettings) -> Result<()> {
     info!("Starting iphone-mirror-rs in optional AirPlay (H.264) Receiver mode...");
 
@@ -3423,10 +3653,10 @@ async fn run_airplay_mirror(settings: AppSettings) -> Result<()> {
 
     let event_loop = winit::event_loop::EventLoop::<UiEvent>::with_user_event()
         .build()
-        .context("Failed to create the macOS event loop")?;
+        .context("Failed to create the mirror event loop")?;
     let proxy = event_loop.create_proxy();
 
-    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(4);
+    let (frame_tx, frame_rx) = tokio::sync::mpsc::channel(4);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
     let (button_tx, button_rx) = tokio::sync::mpsc::unbounded_channel::<HardwareButton>();
@@ -3453,68 +3683,15 @@ async fn run_airplay_mirror(settings: AppSettings) -> Result<()> {
     .context("Failed to start AirPlay receiver")?;
     info!(port = airplay.port, name = %airplay.receiver_name, "AirPlay H.264 receiver ready");
 
-    let latest_frame: Arc<std::sync::Mutex<Option<DecodedFrame>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let frame_pending = Arc::new(AtomicBool::new(false));
-    let latest_frame_tx = latest_frame.clone();
-    let frame_pending_tx = frame_pending.clone();
-    let frame_proxy = proxy.clone();
-    tokio::spawn(async move {
-        while let Some(frame) = frame_rx.recv().await {
-            if let Ok(mut slot) = latest_frame_tx.lock() {
-                *slot = Some(frame);
-            }
-            if !frame_pending_tx.swap(true, Ordering::AcqRel)
-                && frame_proxy.send_event(UiEvent::FrameReady).is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    let signal_proxy = proxy.clone();
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            if let Ok(mut terminate) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                tokio::select! {
-                    _ = terminate.recv() => {}
-                    _ = tokio::signal::ctrl_c() => {}
-                }
-                let _ = signal_proxy.send_event(UiEvent::ShutdownRequested);
-            }
-        }
-    });
-
-    let audio_muted_watch = audio_muted.clone();
-    let mut audio_shutdown_rx = shutdown_rx.clone();
-    let airplay_shutdown_proxy = proxy.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
-        let mut was_muted = false;
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {
-                    let muted = audio_muted_watch.load(Ordering::Relaxed);
-                    if muted != was_muted {
-                        audio_mute.set(muted);
-                        if !muted {
-                            audio_ring.clear();
-                        }
-                        was_muted = muted;
-                    }
-                }
-                changed = audio_shutdown_rx.changed() => {
-                    if changed.is_err() || *audio_shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-            }
-        }
-        let _ = airplay_shutdown_proxy.send_event(UiEvent::ShutdownComplete);
-    });
+    let (latest_frame, frame_pending) = spawn_frame_forwarder(frame_rx, proxy.clone());
+    spawn_signal_shutdown(proxy.clone());
+    spawn_audio_mute_watcher(
+        audio_muted.clone(),
+        audio_mute,
+        audio_ring,
+        shutdown_rx.clone(),
+        proxy.clone(),
+    );
 
     let hid_proxy = proxy.clone();
     let hid_shutdown_rx = shutdown_rx.clone();
@@ -3533,55 +3710,181 @@ async fn run_airplay_mirror(settings: AppSettings) -> Result<()> {
         }
     });
 
-    let mut app = MirrorApp {
-        window: None,
-        renderer: None,
+    let mut app = build_simple_mirror_app(
+        "iPhone Mirror".to_string(),
         latest_frame,
         frame_pending,
         shutdown_tx,
-        frame_count: 0,
-        frame_size: None,
-        cursor_position: None,
-        touch_active: false,
-        scroll_active: false,
-        scroll_deadline: None,
-        scroll_started: false,
-        scroll_accum: (0.0, 0.0),
-        scroll_anchor: (u16::MAX / 2, u16::MAX / 2),
-        suppress_click_until: None,
-        last_touch_position: None,
         input_tx,
         button_tx,
         audio_muted,
-        screenshot_requested: false,
-        always_on_top: false,
-        fullscreen: false,
-        auto_rotate: settings.auto_rotate,
-        rotation: DisplayRotation::Portrait,
-        manual_rotation_override: false,
-        frame_is_landscape: None,
-        pressed_keys: BTreeSet::new(),
-        modifiers: winit::keyboard::ModifiersState::empty(),
-        clipboard: SystemClipboard::new(),
+        settings.auto_rotate,
         clipboard_tx,
-        last_device_clipboard: None,
-        transfer_tx: None,
-        drop_candidates: Vec::new(),
-        drop_deadline: None,
-        transfer_status: None,
-        stream_error: None,
-        shutting_down: false,
-    };
+    );
 
     let loop_result = event_loop
         .run_app(&mut app)
-        .context("macOS window event loop failed");
+        .context("Mirror window event loop failed");
     airplay.stop();
     drop(audio_output);
     drop(shutdown_rx);
     loop_result?;
     if let Some(error) = app.stream_error {
         anyhow::bail!("AirPlay mirror session failed: {error}");
+    }
+    Ok(())
+}
+
+async fn run_android_mirror(
+    settings: AppSettings,
+    serial: Option<String>,
+    bitrate_preset: StreamBitratePreset,
+) -> Result<()> {
+    info!("Starting Android screen mirroring via ADB (scrcpy)...");
+
+    let (mut audio_output, audio_ring, audio_mute) = create_output(14_400);
+    audio_output.prepare()?;
+    audio_output.start()?;
+    info!(
+        backend = audio_output.backend_name(),
+        "Android audio output started"
+    );
+
+    let event_loop = winit::event_loop::EventLoop::<UiEvent>::with_user_event()
+        .build()
+        .context("Failed to create the mirror event loop")?;
+    let proxy = event_loop.create_proxy();
+
+    let (frame_tx, frame_rx) = tokio::sync::mpsc::channel(4);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (button_tx, mut button_rx) = tokio::sync::mpsc::unbounded_channel::<HardwareButton>();
+    let (clipboard_tx, mut clipboard_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ClipboardContent>();
+    let (android_tx, android_rx) = tokio::sync::mpsc::unbounded_channel();
+    let audio_muted = Arc::new(AtomicBool::new(false));
+    let decoded_frames = Arc::new(AtomicU64::new(0));
+
+    let auto_rotate = settings.auto_rotate;
+    let orient_proxy = proxy.clone();
+    let orientation_cb: Arc<dyn Fn(DisplayRotation) + Send + Sync> = Arc::new(move |rotation| {
+        if auto_rotate {
+            let _ = orient_proxy.send_event(UiEvent::Orientation(rotation));
+        }
+    });
+
+    let clip_proxy = proxy.clone();
+    let clipboard_cb: Arc<dyn Fn(ClipboardContent) + Send + Sync> = Arc::new(move |content| {
+        let _ = clip_proxy.send_event(UiEvent::Clipboard(content));
+    });
+
+    let (latest_frame, frame_pending) = spawn_frame_forwarder(frame_rx, proxy.clone());
+    spawn_signal_shutdown(proxy.clone());
+    spawn_audio_mute_watcher(
+        audio_muted.clone(),
+        audio_mute,
+        audio_ring.clone(),
+        shutdown_rx.clone(),
+        proxy.clone(),
+    );
+
+    let bridge_tx = android_tx.clone();
+    tokio::spawn(async move {
+        while let Some(cmd) = input_rx.recv().await {
+            let mapped = match cmd {
+                InputCommand::Down(x, y) => AndroidInputCommand::Down(x, y),
+                InputCommand::Move(x, y) => AndroidInputCommand::Move(x, y),
+                InputCommand::Up(x, y) => AndroidInputCommand::Up(x, y),
+                InputCommand::ScrollStart(x, y) => AndroidInputCommand::ScrollStart(x, y),
+                InputCommand::ScrollMove(dx, dy) => AndroidInputCommand::ScrollMove(dx, dy),
+                InputCommand::ScrollEnd => AndroidInputCommand::ScrollEnd,
+                InputCommand::SetKeys(usages) => AndroidInputCommand::SetKeys(usages),
+                InputCommand::NavigateBack(_) => AndroidInputCommand::Back,
+            };
+            if bridge_tx.send(mapped).is_err() {
+                break;
+            }
+        }
+    });
+
+    let btn_tx = android_tx.clone();
+    tokio::spawn(async move {
+        while let Some(btn) = button_rx.recv().await {
+            let mapped = match btn {
+                HardwareButton::Home => AndroidInputCommand::Home,
+                HardwareButton::Lock => AndroidInputCommand::Lock,
+                HardwareButton::VolumeUp => AndroidInputCommand::VolumeUp,
+                HardwareButton::VolumeDown => AndroidInputCommand::VolumeDown,
+                HardwareButton::Mute => AndroidInputCommand::Mute,
+            };
+            if btn_tx.send(mapped).is_err() {
+                break;
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        while let Some(content) = clipboard_rx.recv().await {
+            if let ClipboardContent::Text(text) = content {
+                if android_tx
+                    .send(AndroidInputCommand::SetClipboard(text))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+
+    let prefer_wifi = settings.transport == TransportPreference::Wifi;
+    let video_bit_rate = bitrate_for_preset(bitrate_preset);
+    let session_proxy = proxy.clone();
+    let session_shutdown_rx = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let res = run_android_session(
+            serial,
+            prefer_wifi,
+            video_bit_rate,
+            frame_tx,
+            decoded_frames,
+            audio_ring,
+            android_rx,
+            clipboard_cb,
+            orientation_cb,
+            session_shutdown_rx,
+        )
+        .await;
+        match res {
+            Ok(()) => {
+                let _ = session_proxy.send_event(UiEvent::ShutdownComplete);
+            }
+            Err(err) => {
+                let _ = session_proxy.send_event(UiEvent::StreamError(err.to_string()));
+            }
+        }
+    });
+
+    let mut app = build_simple_mirror_app(
+        "iPhone Mirror · Android".to_string(),
+        latest_frame,
+        frame_pending,
+        shutdown_tx,
+        input_tx,
+        button_tx,
+        audio_muted,
+        settings.auto_rotate,
+        clipboard_tx,
+    );
+
+    let loop_result = event_loop
+        .run_app(&mut app)
+        .context("Mirror window event loop failed");
+    let _ = app.shutdown_tx.send(true);
+    drop(audio_output);
+    drop(shutdown_rx);
+    loop_result?;
+    if let Some(error) = app.stream_error {
+        anyhow::bail!("Android mirror session failed: {error}");
     }
     Ok(())
 }
