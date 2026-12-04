@@ -8,7 +8,7 @@
 
 use ab_glyph_rasterizer::{point, Rasterizer};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, env, fs, path::PathBuf, process::Stdio, sync::Arc};
+use std::{collections::HashMap, env, fs, path::PathBuf, sync::Arc};
 use ttf_parser::{Face, OutlineBuilder};
 
 // ============================================================================
@@ -1002,8 +1002,8 @@ impl FontRenderer {
         };
         let output = std::process::Command::new("fc-match")
             .args(["-f", "%{file}", pattern])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
             .output()
             .ok()?;
         if !output.status.success() {
