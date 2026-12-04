@@ -49,7 +49,11 @@ use iphone_mirror_rs::{
         rsd_tunnel::RsdTunnel,
         wifi::{self, WifiDevice},
     },
-    ui::metal_renderer::MetalRenderer,
+    ui::{
+        glass::GlassQuality,
+        metal_renderer::MetalRenderer,
+        mirror_overlay::{HudDotKind, MirrorOverlay, MirrorOverlayInput, ToolbarAction},
+    },
 };
 use std::collections::BTreeSet;
 use std::env;
@@ -110,6 +114,10 @@ struct AppSettings {
     auto_connect: bool,
     #[serde(default = "default_true")]
     auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    show_mirror_toolbar: bool,
+    #[serde(default)]
+    glass_quality: GlassQuality,
     #[serde(default)]
     notifications: NotificationSettings,
 }
@@ -121,6 +129,8 @@ impl Default for AppSettings {
             auto_rotate: true,
             auto_connect: false,
             auto_check_updates: true,
+            show_mirror_toolbar: true,
+            glass_quality: GlassQuality::Full,
             notifications: NotificationSettings::default(),
         }
     }
@@ -235,7 +245,9 @@ struct MirrorApp {
     transfer_tx: Option<tokio::sync::mpsc::UnboundedSender<TransferCommand>>,
     drop_candidates: Vec<std::path::PathBuf>,
     drop_deadline: Option<std::time::Instant>,
-    transfer_status: Option<String>,
+    overlay: MirrorOverlay,
+    last_rendered_frame: Option<DecodedFrame>,
+    initial_hud_shown: bool,
     stream_error: Option<String>,
     shutting_down: bool,
 }
@@ -316,17 +328,50 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                     if std::mem::take(&mut self.screenshot_requested) {
                         match default_screenshot_path() {
                             Ok(path) => match save_frame_png(&frame, &path) {
-                                Ok(()) => info!(path = %path.display(), "Saved screenshot"),
-                                Err(error) => warn!(%error, "Failed to save screenshot"),
+                                Ok(()) => {
+                                    info!(path = %path.display(), "Saved screenshot");
+                                    let fname = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .map(str::to_string);
+                                    self.overlay.set_hud(
+                                        HudDotKind::Info,
+                                        "Screenshot saved",
+                                        fname,
+                                        false,
+                                    );
+                                }
+                                Err(error) => {
+                                    warn!(%error, "Failed to save screenshot");
+                                    self.overlay.set_hud(
+                                        HudDotKind::Error,
+                                        "Screenshot failed",
+                                        None,
+                                        false,
+                                    );
+                                }
                             },
                             Err(error) => {
                                 warn!(%error, "Failed to prepare the screenshot directory")
                             }
                         }
                     }
-                    if let Err(error) = renderer.render_frame(&frame) {
+                    if !self.initial_hud_shown {
+                        self.initial_hud_shown = true;
+                        self.overlay.set_hud(
+                            HudDotKind::Live,
+                            self.window_title.clone(),
+                            Some(format!("{}x{}", frame.width(), frame.height())),
+                            false,
+                        );
+                    }
+                    let input = self.overlay_input();
+                    if let Err(error) =
+                        renderer.render_frame_with_overlay(&frame, &mut self.overlay, input)
+                    {
                         warn!(%error, "Failed to present decoded frame");
                     }
+                    self.last_rendered_frame = Some(frame);
                 }
             }
             UiEvent::Orientation(rotation) => {
@@ -338,7 +383,12 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                 use TransferEvent::*;
                 match event {
                     Started { files } => {
-                        self.transfer_status = Some(format!("Sending {files} file(s)…"));
+                        self.overlay.set_transfer(
+                            format!("Sending {files} file(s)…"),
+                            Some(0.0),
+                            false,
+                            None,
+                        );
                     }
                     Progress {
                         name,
@@ -348,9 +398,12 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                         file_count,
                     } => {
                         let percent = (sent * 100).checked_div(total).unwrap_or(100).min(100);
-                        self.transfer_status = Some(format!(
-                            "Sending {name} ({percent}%) — {file_index}/{file_count}"
-                        ));
+                        self.overlay.set_transfer(
+                            format!("{file_index} / {file_count} · {name} · {percent}%"),
+                            Some(percent as f32 / 100.0),
+                            false,
+                            None,
+                        );
                     }
                     FileStaged { name, .. } => {
                         info!(%name, "File staged on iPhone");
@@ -359,15 +412,24 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                         info!(files, "File URLs published on iPhone pasteboard");
                     }
                     Completed { files } => {
-                        self.transfer_status =
-                            Some(format!("Sent {files} file(s) — paste on iPhone (⌘V)"));
+                        self.overlay.set_transfer(
+                            format!("Sent {files} file(s) — paste on iPhone (⌘V)"),
+                            Some(1.0),
+                            false,
+                            Some(4),
+                        );
                     }
                     Failed { name, message } => {
                         warn!(?name, %message, "File transfer failed");
-                        self.transfer_status = Some(format!("Transfer failed: {message}"));
+                        self.overlay.set_transfer(
+                            format!("Transfer failed: {message}"),
+                            None,
+                            true,
+                            Some(6),
+                        );
                     }
                 }
-                self.update_window_title();
+                self.redraw_overlay_now();
             }
             UiEvent::StreamError(error) => {
                 tracing::error!(%error, "Display stream stopped");
@@ -421,12 +483,15 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                 if let Some(renderer) = &self.renderer {
                     renderer.resize(size.width, size.height);
                 }
+                self.redraw_overlay_now();
             }
             winit::event::WindowEvent::ScaleFactorChanged { .. } => {
                 if let (Some(window), Some(renderer)) = (&self.window, &self.renderer) {
                     let size = window.inner_size();
+                    renderer.set_scale_factor(window.scale_factor() as f32);
                     renderer.resize(size.width, size.height);
                 }
+                self.redraw_overlay_now();
             }
             winit::event::WindowEvent::RedrawRequested => {
                 if self.frame_count == 0 {
@@ -434,15 +499,40 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                         let size = window.inner_size();
                         renderer.resize(size.width, size.height);
                     }
+                } else {
+                    self.redraw_overlay_now();
                 }
             }
             winit::event::WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_position = Some(position);
+                let mut hovered_toolbar = false;
+                if let Some(window) = &self.window {
+                    let scale = window.scale_factor().max(0.5) as f32;
+                    let size = window.inner_size();
+                    let lx = position.x as f32 / scale;
+                    let ly = position.y as f32 / scale;
+                    let lw = size.width as f32 / scale;
+                    let lh = size.height as f32 / scale;
+                    let landscape = self
+                        .frame_is_landscape
+                        .unwrap_or(self.rotation.is_landscape());
+                    self.overlay.on_pointer_moved(lx, ly, lw, lh, landscape);
+                    hovered_toolbar = self.overlay.blocks_phone_touch(lx, ly);
+                    window.set_cursor(if hovered_toolbar {
+                        winit::window::CursorIcon::Pointer
+                    } else {
+                        winit::window::CursorIcon::Default
+                    });
+                }
                 if self.touch_active {
                     if let Some((x, y)) = self.touch_coordinates(position) {
                         self.last_touch_position = Some((x, y));
                         let _ = self.input_tx.send(InputCommand::Move(x, y));
                     }
+                } else if self.frame_count > 0
+                    && (self.overlay.is_toolbar_interactive() || hovered_toolbar)
+                {
+                    self.redraw_overlay_now();
                 }
             }
             winit::event::WindowEvent::MouseInput {
@@ -451,6 +541,19 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                 ..
             } => match state {
                 winit::event::ElementState::Pressed => {
+                    if let (Some(position), Some(window)) = (self.cursor_position, &self.window) {
+                        let scale = window.scale_factor().max(0.5) as f32;
+                        let lx = position.x as f32 / scale;
+                        let ly = position.y as f32 / scale;
+                        if let Some(action) = self.overlay.on_mouse_down(lx, ly) {
+                            self.perform_toolbar_action(action);
+                            self.redraw_overlay_now();
+                            return;
+                        }
+                        if self.overlay.blocks_phone_touch(lx, ly) {
+                            return;
+                        }
+                    }
                     if self.scroll_active
                         || self
                             .suppress_click_until
@@ -468,6 +571,7 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                     }
                 }
                 winit::event::ElementState::Released => {
+                    self.overlay.on_mouse_up();
                     if self.touch_active {
                         self.touch_active = false;
                         let release = self
@@ -478,9 +582,13 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                             let _ = self.input_tx.send(InputCommand::Up(x, y));
                         }
                     }
+                    if self.overlay.is_toolbar_interactive() {
+                        self.redraw_overlay_now();
+                    }
                 }
             },
             winit::event::WindowEvent::CursorLeft { .. } => {
+                self.overlay.on_pointer_left();
                 if self.touch_active {
                     self.touch_active = false;
                     if let Some((x, y)) = self.last_touch_position.take() {
@@ -619,8 +727,8 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                             || self.pressed_keys.contains(&0xE4);
                         if control {
                             if code == winit::keyboard::KeyCode::KeyM {
-                                let was_muted = self.audio_muted.fetch_xor(true, Ordering::Relaxed);
-                                info!(muted = !was_muted, "Toggled host audio mute");
+                                self.toggle_audio_mute();
+                                self.redraw_overlay_now();
                                 return;
                             }
                             if code == winit::keyboard::KeyCode::KeyS {
@@ -628,35 +736,24 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                                 return;
                             }
                             if code == winit::keyboard::KeyCode::KeyT {
-                                self.always_on_top = !self.always_on_top;
-                                if let Some(window) = &self.window {
-                                    window.set_window_level(if self.always_on_top {
-                                        winit::window::WindowLevel::AlwaysOnTop
-                                    } else {
-                                        winit::window::WindowLevel::Normal
-                                    });
-                                }
-                                info!(always_on_top = self.always_on_top, "Toggled always-on-top");
+                                self.toggle_always_on_top();
+                                self.redraw_overlay_now();
                                 return;
                             }
                             if code == winit::keyboard::KeyCode::KeyR {
-                                let next = self.rotation.cycle_manual();
-                                self.manual_rotation_override = next != DisplayRotation::Portrait;
-                                self.apply_rotation(next);
-                                info!(rotation = next.label(), "Rotated mirror display manually");
+                                self.rotate_manual();
+                                self.redraw_overlay_now();
+                                return;
+                            }
+                            if code == winit::keyboard::KeyCode::KeyD {
+                                self.overlay.show_diagnostics = !self.overlay.show_diagnostics;
+                                self.redraw_overlay_now();
                                 return;
                             }
                             if code == winit::keyboard::KeyCode::KeyF && self.modifiers.super_key()
                             {
-                                self.fullscreen = !self.fullscreen;
-                                if let Some(window) = &self.window {
-                                    window.set_fullscreen(if self.fullscreen {
-                                        Some(winit::window::Fullscreen::Borderless(None))
-                                    } else {
-                                        None
-                                    });
-                                }
-                                info!(fullscreen = self.fullscreen, "Toggled fullscreen");
+                                self.toggle_fullscreen();
+                                self.redraw_overlay_now();
                                 return;
                             }
                             let button = match code {
@@ -705,17 +802,14 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                 if !self.drop_candidates.contains(&path) {
                     self.drop_candidates.push(path);
                 }
-                self.transfer_status = Some(format!(
-                    "Drop {} file(s) to send to iPhone",
-                    self.drop_candidates.len()
-                ));
-                self.update_window_title();
+                self.overlay.set_drop_hover(self.drop_candidates.len());
+                self.redraw_overlay_now();
             }
             winit::event::WindowEvent::HoveredFileCancelled => {
                 self.drop_candidates.clear();
                 self.drop_deadline = None;
-                self.transfer_status = None;
-                self.update_window_title();
+                self.overlay.set_drop_hover(0);
+                self.redraw_overlay_now();
             }
             winit::event::WindowEvent::DroppedFile(path) => {
                 if !self.drop_candidates.contains(&path) {
@@ -724,9 +818,14 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                 // winit sends one event per file; batch a multi-file drop.
                 self.drop_deadline =
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
-                self.transfer_status =
-                    Some(format!("Preparing {} file(s)…", self.drop_candidates.len()));
-                self.update_window_title();
+                self.overlay.set_drop_hover(0);
+                self.overlay.set_transfer(
+                    format!("Preparing {} file(s)…", self.drop_candidates.len()),
+                    None,
+                    false,
+                    None,
+                );
+                self.redraw_overlay_now();
             }
             _ => {}
         }
@@ -745,8 +844,9 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                     if transfer_tx.send(TransferCommand::SendFiles(paths)).is_ok() {
                         info!("Queued dropped files for transfer");
                     } else {
-                        self.transfer_status = Some("File transfer unavailable".to_string());
-                        self.update_window_title();
+                        self.overlay
+                            .set_transfer("File transfer unavailable", None, true, Some(5));
+                        self.redraw_overlay_now();
                     }
                 }
             }
@@ -761,12 +861,27 @@ impl winit::application::ApplicationHandler<UiEvent> for MirrorApp {
                 let _ = self.clipboard_tx.send(content);
             }
         }
-        let clipboard_deadline = now + std::time::Duration::from_millis(250);
-        let next = std::iter::once(clipboard_deadline)
+        if let Some(window) = &self.window {
+            let scale = window.scale_factor().max(0.5) as f32;
+            let size = window.inner_size();
+            let lw = size.width as f32 / scale;
+            let lh = size.height as f32 / scale;
+            let input = self.overlay_input();
+            if self.overlay.tick(input, lw, lh) && self.frame_count > 0 {
+                self.redraw_overlay_now();
+            }
+        }
+        let tick_ms = if self.overlay.is_toolbar_interactive() || self.overlay.show_diagnostics {
+            60
+        } else {
+            250
+        };
+        let poll_deadline = now + std::time::Duration::from_millis(tick_ms);
+        let next = std::iter::once(poll_deadline)
             .chain(self.scroll_deadline)
             .chain(self.drop_deadline)
             .min()
-            .unwrap_or(clipboard_deadline);
+            .unwrap_or(poll_deadline);
         event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next));
     }
 }
@@ -875,14 +990,145 @@ fn key_code_to_hid_usage(code: winit::keyboard::KeyCode) -> Option<u16> {
     })
 }
 
+fn show_toolbar_from_env(default: bool) -> bool {
+    match env::var("IPHONE_MIRROR_SHOW_TOOLBAR")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("1") | Some("true") | Some("yes") => true,
+        Some("0") | Some("false") | Some("no") => false,
+        _ => default,
+    }
+}
+
 impl MirrorApp {
-    fn update_window_title(&self) {
+    fn overlay_input(&self) -> MirrorOverlayInput {
+        MirrorOverlayInput {
+            audio_muted: self.audio_muted.load(Ordering::Relaxed),
+            always_on_top: self.always_on_top,
+            fullscreen: self.fullscreen,
+            landscape: self
+                .frame_is_landscape
+                .unwrap_or(self.rotation.is_landscape()),
+            rotation: self.rotation,
+            frame_count: self.frame_count,
+            frame_size: self.frame_size,
+        }
+    }
+
+    fn redraw_overlay_now(&mut self) {
+        if self.frame_count == 0 {
+            return;
+        }
+        let input = self.overlay_input();
+        if let Some(renderer) = &self.renderer {
+            if let Err(error) = renderer.redraw_cached_overlay(
+                self.last_rendered_frame.as_ref(),
+                &mut self.overlay,
+                input,
+            ) {
+                debug!(%error, "Failed to redraw mirror overlay");
+            }
+        }
+    }
+
+    fn toggle_audio_mute(&mut self) {
+        let was_muted = self.audio_muted.fetch_xor(true, Ordering::Relaxed);
+        let muted = !was_muted;
+        info!(muted, "Toggled host audio mute");
+        self.overlay.set_hud(
+            HudDotKind::Info,
+            if muted {
+                "Desktop audio muted"
+            } else {
+                "Desktop audio active"
+            },
+            None,
+            false,
+        );
+    }
+
+    fn toggle_always_on_top(&mut self) {
+        self.always_on_top = !self.always_on_top;
         if let Some(window) = &self.window {
-            let title = match &self.transfer_status {
-                Some(status) => format!("{} — {status}", self.window_title),
-                None => self.window_title.clone(),
-            };
-            window.set_title(&title);
+            window.set_window_level(if self.always_on_top {
+                winit::window::WindowLevel::AlwaysOnTop
+            } else {
+                winit::window::WindowLevel::Normal
+            });
+        }
+        info!(always_on_top = self.always_on_top, "Toggled always-on-top");
+        self.overlay.set_hud(
+            HudDotKind::Info,
+            if self.always_on_top {
+                "Always on top pinned"
+            } else {
+                "Always on top off"
+            },
+            None,
+            false,
+        );
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+        if let Some(window) = &self.window {
+            window.set_fullscreen(if self.fullscreen {
+                Some(winit::window::Fullscreen::Borderless(None))
+            } else {
+                None
+            });
+        }
+        info!(fullscreen = self.fullscreen, "Toggled fullscreen");
+    }
+
+    fn rotate_manual(&mut self) {
+        let next = self.rotation.cycle_manual();
+        self.manual_rotation_override = next != DisplayRotation::Portrait;
+        self.apply_rotation(next);
+        info!(rotation = next.label(), "Rotated mirror display manually");
+        self.overlay.set_hud(
+            HudDotKind::Info,
+            if next.is_landscape() {
+                "Landscape"
+            } else {
+                "Portrait"
+            },
+            None,
+            false,
+        );
+    }
+
+    fn perform_toolbar_action(&mut self, action: ToolbarAction) {
+        match action {
+            ToolbarAction::Home => {
+                let _ = self.button_tx.send(HardwareButton::Home);
+            }
+            ToolbarAction::Back => {
+                self.end_scroll();
+                let _ = self
+                    .input_tx
+                    .send(InputCommand::NavigateBack(self.rotation));
+            }
+            ToolbarAction::Lock => {
+                let _ = self.button_tx.send(HardwareButton::Lock);
+            }
+            ToolbarAction::VolumeDown => {
+                let _ = self.button_tx.send(HardwareButton::VolumeDown);
+            }
+            ToolbarAction::VolumeUp => {
+                let _ = self.button_tx.send(HardwareButton::VolumeUp);
+            }
+            ToolbarAction::Screenshot => {
+                self.screenshot_requested = true;
+            }
+            ToolbarAction::Rotate => self.rotate_manual(),
+            ToolbarAction::MuteAudio => self.toggle_audio_mute(),
+            ToolbarAction::AlwaysOnTop => self.toggle_always_on_top(),
+            ToolbarAction::Fullscreen => self.toggle_fullscreen(),
         }
     }
 
@@ -3130,7 +3376,12 @@ async fn run_mirror() -> Result<()> {
         transfer_tx: transfer_command_tx,
         drop_candidates: Vec::new(),
         drop_deadline: None,
-        transfer_status: None,
+        overlay: MirrorOverlay::new(
+            show_toolbar_from_env(settings.show_mirror_toolbar),
+            GlassQuality::from_env_or(settings.glass_quality),
+        ),
+        last_rendered_frame: None,
+        initial_hud_shown: false,
         stream_error: None,
         shutting_down: false,
     };
@@ -3521,7 +3772,7 @@ fn build_simple_mirror_app(
     input_tx: tokio::sync::mpsc::UnboundedSender<InputCommand>,
     button_tx: tokio::sync::mpsc::UnboundedSender<HardwareButton>,
     audio_muted: Arc<AtomicBool>,
-    auto_rotate: bool,
+    settings: &AppSettings,
     clipboard_tx: tokio::sync::mpsc::UnboundedSender<ClipboardContent>,
 ) -> MirrorApp {
     MirrorApp {
@@ -3548,7 +3799,7 @@ fn build_simple_mirror_app(
         screenshot_requested: false,
         always_on_top: false,
         fullscreen: false,
-        auto_rotate,
+        auto_rotate: settings.auto_rotate,
         rotation: DisplayRotation::Portrait,
         manual_rotation_override: false,
         frame_is_landscape: None,
@@ -3560,7 +3811,12 @@ fn build_simple_mirror_app(
         transfer_tx: None,
         drop_candidates: Vec::new(),
         drop_deadline: None,
-        transfer_status: None,
+        overlay: MirrorOverlay::new(
+            show_toolbar_from_env(settings.show_mirror_toolbar),
+            GlassQuality::from_env_or(settings.glass_quality),
+        ),
+        last_rendered_frame: None,
+        initial_hud_shown: false,
         stream_error: None,
         shutting_down: false,
     }
@@ -3711,14 +3967,14 @@ async fn run_airplay_mirror(settings: AppSettings) -> Result<()> {
     });
 
     let mut app = build_simple_mirror_app(
-        "iPhone Mirror".to_string(),
+        "iPhone Mirror · AirPlay".to_string(),
         latest_frame,
         frame_pending,
         shutdown_tx,
         input_tx,
         button_tx,
         audio_muted,
-        settings.auto_rotate,
+        &settings,
         clipboard_tx,
     );
 
@@ -3872,7 +4128,7 @@ async fn run_android_mirror(
         input_tx,
         button_tx,
         audio_muted,
-        settings.auto_rotate,
+        &settings,
         clipboard_tx,
     );
 

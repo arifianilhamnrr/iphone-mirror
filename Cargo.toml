@@ -1,6 +1,6 @@
 [package]
 name = "iphone-mirror-rs"
-version = "0.6.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Native zero-copy 60fps iPhone screen mirroring & HID touch control for macOS/Hackintosh"
@@ -50,10 +50,12 @@ rand = "0.8"
 winit = "0.30"
 raw-window-handle = "0.6"
 
-# Linux 2D UI Font Rasterization & BlueZ D-Bus (Pure Rust, zero C deps)
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+# 2D Font Rasterization & Liquid Glass UI (Pure Rust, zero C deps)
 ttf-parser = "0.25"
 ab_glyph_rasterizer = "0.1"
+
+# Linux BlueZ D-Bus (Pure Rust, zero C deps)
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 zbus = { version = "4", default-features = false, features = ["tokio"] }
 
 # macOS Native Frameworks (macOS 12 Monterey .. macOS 26 Tahoe)

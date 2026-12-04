@@ -592,10 +592,6 @@ pub(crate) mod libav_sys {
     pub const AV_CODEC_FLAG_LOW_DELAY: i32 = 1 << 19;
     pub const AV_INPUT_BUFFER_PADDING_SIZE: usize = 64;
 
-    pub const AVCTX_FLAGS_OFFSET: usize = 64;
-    pub const AVCTX_EXTRADATA_OFFSET: usize = 72;
-    pub const AVCTX_EXTRADATA_SIZE_OFFSET: usize = 80;
-
     pub const AVPKT_DATA_OFFSET: usize = 24;
     pub const AVPKT_SIZE_OFFSET: usize = 32;
 
@@ -605,6 +601,22 @@ pub(crate) mod libav_sys {
     pub const AVFRAME_HEIGHT_OFFSET: usize = 108;
     pub const AVFRAME_NB_SAMPLES_OFFSET: usize = 112;
     pub const AVFRAME_FORMAT_OFFSET: usize = 116;
+
+    #[repr(C)]
+    struct AvOptionHeader {
+        _name: *const c_char,
+        _help: *const c_char,
+        offset: c_int,
+    }
+
+    pub(crate) const fn avctx_offsets_from_flags(flags_offset: usize) -> (usize, usize, usize) {
+        // AVCodecContext fields in order: int flags, int flags2, uint8_t *extradata, int extradata_size.
+        let after_flags2 = flags_offset + 8;
+        let ptr_align = std::mem::align_of::<*mut u8>();
+        let extradata_offset = (after_flags2 + ptr_align - 1) & !(ptr_align - 1);
+        let extradata_size_offset = extradata_offset + std::mem::size_of::<*mut u8>();
+        (flags_offset, extradata_offset, extradata_size_offset)
+    }
 
     #[cfg(target_os = "linux")]
     extern "C" {
@@ -642,6 +654,44 @@ pub(crate) mod libav_sys {
             bail!("Missing symbol {}", name.to_string_lossy());
         }
         Ok(std::mem::transmute_copy(&ptr))
+    }
+
+    unsafe fn resolve_avctx_offsets(
+        avcodec_lib: *mut c_void,
+        avutil_lib: *mut c_void,
+        ctx: *const u8,
+    ) -> (usize, usize, usize) {
+        if let Ok(av_opt_find) = load_sym::<
+            unsafe extern "C" fn(
+                *const c_void,
+                *const c_char,
+                *const c_char,
+                c_int,
+                c_int,
+            ) -> *const AvOptionHeader,
+        >(avutil_lib, c"av_opt_find")
+        {
+            let opt = av_opt_find(ctx.cast(), c"flags".as_ptr(), ptr::null(), 0, 0);
+            if !opt.is_null() {
+                let off = (*opt).offset;
+                if (0..=256).contains(&off) {
+                    return avctx_offsets_from_flags(off as usize);
+                }
+            }
+        }
+        let default_flags = if let Ok(avcodec_version) =
+            load_sym::<unsafe extern "C" fn() -> u32>(avcodec_lib, c"avcodec_version")
+        {
+            let major = (avcodec_version() >> 16) & 0xFF;
+            if major < 59 {
+                76
+            } else {
+                64
+            }
+        } else {
+            64
+        };
+        avctx_offsets_from_flags(default_flags)
     }
 
     /// Runtime-loaded `libavcodec` + `libavutil` dispatch table and owned decoder structs.
@@ -756,14 +806,16 @@ pub(crate) mod libav_sys {
                     bail!("Failed to allocate libavcodec context/packet/frame");
                 }
 
-                if low_delay {
-                    let flags_ptr = ctx.add(AVCTX_FLAGS_OFFSET).cast::<i32>();
-                    let cur = flags_ptr.read_unaligned();
-                    flags_ptr.write_unaligned(cur | AV_CODEC_FLAG_LOW_DELAY);
-                }
-
-                if let Some(extra) = extradata {
-                    if !extra.is_empty() {
+                if low_delay || extradata.is_some_and(|e| !e.is_empty()) {
+                    // Resolve flags/extradata offsets at runtime so FFmpeg 4.x (flags@76) and 5+ (flags@64) both match.
+                    let (flags_off, extradata_off, extradata_size_off) =
+                        resolve_avctx_offsets(avcodec_lib, avutil_lib, ctx);
+                    if low_delay {
+                        let flags_ptr = ctx.add(flags_off).cast::<i32>();
+                        let cur = flags_ptr.read_unaligned();
+                        flags_ptr.write_unaligned(cur | AV_CODEC_FLAG_LOW_DELAY);
+                    }
+                    if let Some(extra) = extradata.filter(|e| !e.is_empty()) {
                         let buf = av_mallocz(extra.len() + AV_INPUT_BUFFER_PADDING_SIZE);
                         if buf.is_null() {
                             av_frame_free(&mut frame);
@@ -774,10 +826,10 @@ pub(crate) mod libav_sys {
                             bail!("av_mallocz failed for extradata");
                         }
                         ptr::copy_nonoverlapping(extra.as_ptr(), buf, extra.len());
-                        ctx.add(AVCTX_EXTRADATA_OFFSET)
+                        ctx.add(extradata_off)
                             .cast::<*mut u8>()
                             .write_unaligned(buf);
-                        ctx.add(AVCTX_EXTRADATA_SIZE_OFFSET)
+                        ctx.add(extradata_size_off)
                             .cast::<i32>()
                             .write_unaligned(extra.len() as i32);
                     }
@@ -1029,6 +1081,12 @@ mod libav_video {
 mod tests {
     use super::libav_video::LibAvVideoContext;
     use crate::codec::format_desc::VideoCodec;
+
+    #[test]
+    fn avctx_offsets_handle_ffmpeg4_and_ffmpeg5_plus_layouts() {
+        assert_eq!(super::libav_sys::avctx_offsets_from_flags(76), (76, 88, 96));
+        assert_eq!(super::libav_sys::avctx_offsets_from_flags(64), (64, 72, 80));
+    }
 
     #[test]
     fn libav_video_decoder_initializes_for_hevc_and_h264() {

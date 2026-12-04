@@ -2,7 +2,7 @@
 
 Native iPhone screen mirroring for **macOS** and **Linux (Wayland & X11)**, written in Rust.
 
-- Version: **0.6.0**
+- Version: **1.0.0**
 - Hosts:
   - **macOS 12 Monterey** or newer (tested up to macOS 26 Tahoe, `x86_64`)
   - **Linux (`x86_64`, glibc >= 2.35)** — officially supported for general desktop users on both **Wayland** (GNOME, KDE Plasma, Hyprland, Sway) and **X11** (XFCE, i3, Cinnamon, MATE) across Ubuntu 22.04+, Pop!_OS 22.04/24.04+, Debian 12+, Linux Mint 21+, Fedora, Arch/CachyOS, and openSUSE via runtime dynamic loading (PipeWire / PulseAudio / ALSA audio)
@@ -63,7 +63,8 @@ Native iPhone screen mirroring for **macOS** and **Linux (Wayland & X11)**, writ
 - Automatic recovery after media stalls or RTP packet loss.
 - Full-resolution PNG screenshots.
 - Fullscreen, auto-rotate, and always-on-top controls.
-- Single-color Glassmorphism SwiftUI launcher with iPhone user/model name detection and GitHub release update checker.
+- Liquid Glass launcher (`macOS` SwiftUI & `Linux` pure-Rust optical engine with SDF bevel refraction, dual-lobe directional rim, and selectable `Full`/`Lite`/`Off` quality) with iPhone user/model name detection and GitHub release update checker.
+- Floating **Mirror Toolbar** & **Liquid Glass HUDs** inside the mirror window: auto-hiding quick-actions rail (Home, Back, Lock, Volume Down/Up, Screenshot, Rotate, Audio Mute, Always-on-Top, Fullscreen), collapsible connection status pill, Drag-and-Drop file transfer HUD, and opt-in `Ctrl+D` live diagnostics pill.
 - Hardware-clocked AudioUnit output with a lock-free PCM ring buffer, replacing the timer-driven AudioQueue path.
 - Audio RTP reorder buffer with silence concealment for lost packets.
 - Output-device change detection with automatic backend recreation.
@@ -81,7 +82,7 @@ Native iPhone screen mirroring for **macOS** and **Linux (Wayland & X11)**, writ
 ## Installation (macOS)
 
 1. Open the [Releases](https://github.com/arifianilhamnrr/iphone-mirror/releases) page.
-2. Download `iPhone-Mirror-v0.6.0-macOS-x86_64.dmg`.
+2. Download `iPhone-Mirror-v1.0.0-macOS-x86_64.dmg`.
 3. Open the DMG.
 4. Drag **iPhone Mirror.app** into **Applications**.
 5. Eject the DMG.
@@ -105,27 +106,27 @@ Linux support is intended for general desktop users. Release binaries are built 
 ### Option A: `.deb` (Ubuntu / Pop!_OS / Debian / Linux Mint)
 
 ```bash
-sudo apt install ./iphone-mirror_0.6.0_amd64.deb
+sudo apt install ./iphone-mirror_1.0.0_amd64.deb
 ```
 
 ### Option B: Portable `.AppImage` (Any Distro)
 
 ```bash
-chmod +x iPhone-Mirror-v0.6.0-x86_64.AppImage
-./iPhone-Mirror-v0.6.0-x86_64.AppImage
+chmod +x iPhone-Mirror-v1.0.0-x86_64.AppImage
+./iPhone-Mirror-v1.0.0-x86_64.AppImage
 ```
 
 ### Option C: `.rpm` (Fedora / RHEL / openSUSE)
 
 ```bash
-sudo dnf install ./iphone-mirror-0.6.0-1.x86_64.rpm
+sudo dnf install ./iphone-mirror-1.0.0-1.x86_64.rpm
 ```
 
 ### Option D: Universal `.tar.gz` Archive (`install.sh`)
 
 ```bash
-tar -xzf iPhone-Mirror-v0.6.0-linux-x86_64.tar.gz
-cd iPhone-Mirror-v0.6.0-linux-x86_64
+tar -xzf iPhone-Mirror-v1.0.0-linux-x86_64.tar.gz
+cd iPhone-Mirror-v1.0.0-linux-x86_64
 ./install.sh
 ```
 
@@ -206,6 +207,7 @@ Deleting that file requires pairing again by cable.
 | `Ctrl+S` | Save a PNG screenshot |
 | `Ctrl+T` | Toggle always-on-top |
 | `Ctrl+R` | Rotate display manually |
+| `Ctrl+D` | Toggle live Liquid Glass Diagnostics HUD |
 | `Ctrl+Cmd+F` | Toggle borderless fullscreen |
 | `Cmd+,` | Open settings |
 | `↑` / `↓` | Scroll the mirrored screen |
@@ -270,6 +272,8 @@ Open settings with `Cmd+,`.
 - **Wi-Fi only**: list and use direct RemotePairing devices only.
 - **Auto Connect**: start when a matching iPhone appears.
 - **Auto Rotate**: resize the mirror window when the incoming orientation changes.
+- **Show mirror toolbar overlay** (`IPHONE_MIRROR_SHOW_TOOLBAR=1|0`): show or hide the auto-hiding floating Mirror Toolbar capsule (`Chrome` / `Clear` Liquid Glass) at the edge of the mirror window.
+- **Glass quality** (`IPHONE_MIRROR_GLASS=full|lite|off`): choose `Full` (refraction + dual-lobe rim + blur), `Lite` (faster blur, no heavy shadow), or `Off` (opaque Chrome fallback for low-power/high-contrast displays).
 
 ## Automatic DeveloperDiskImage repair
 
@@ -417,8 +421,8 @@ make package
 Generated artifacts:
 
 ```text
-dist/iPhone-Mirror-v0.6.0-macOS-x86_64.dmg
-dist/iPhone-Mirror-v0.6.0-macOS-x86_64.zip
+dist/iPhone-Mirror-v1.0.0-macOS-x86_64.dmg
+dist/iPhone-Mirror-v1.0.0-macOS-x86_64.zip
 dist/SHA256SUMS.txt
 ```
 
@@ -438,7 +442,7 @@ src/
 ├── protocol/    # DisplayService negotiation and RTCP feedback
 ├── transfer/    # AFC staging, pasteboard publication, and file limits
 ├── transport/   # usbmuxd, CoreDeviceProxy, RSD, DDI, and Wi-Fi pairing
-├── ui/          # macOS Metal/Linux wl_shm+X11 renderers, Linux GUI launcher, & tray
+├── ui/          # Liquid Glass engine (glass.rs), mirror Toolbar & HUD (mirror_overlay.rs), Metal/Linux renderers, GUI launcher, & tray
 ├── updater.rs   # GitHub Release check + SHA-256 verified auto-updater
 ├── lib.rs
 └── main.rs

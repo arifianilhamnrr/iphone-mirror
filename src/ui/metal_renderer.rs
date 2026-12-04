@@ -1,5 +1,9 @@
 // language: Rust, file: src/ui/metal_renderer.rs, target: macOS (Metal) & Linux (Wayland/X11)
-use crate::{codec::decoder::DecodedFrame, input::coordinate_mapper::DisplayRotation};
+use crate::{
+    codec::decoder::DecodedFrame,
+    input::coordinate_mapper::DisplayRotation,
+    ui::mirror_overlay::{MirrorOverlay, MirrorOverlayInput},
+};
 use anyhow::{bail, Context, Result};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -11,14 +15,17 @@ use core_graphics_types::geometry::CGSize;
 use foreign_types::ForeignType;
 #[cfg(target_os = "macos")]
 use metal::{
-    CommandQueue, Device, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLStoreAction,
-    MTLViewport, MetalLayer, RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState,
-    TextureRef,
+    CommandQueue, Device, MTLBlendFactor, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
+    MTLRegion, MTLStoreAction, MTLTextureType, MTLTextureUsage, MTLViewport, MetalLayer,
+    RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState, Texture,
+    TextureDescriptor, TextureRef,
 };
 #[cfg(target_os = "macos")]
 use std::{ffi::c_void, ptr};
 
 pub struct MetalRenderer {
+    #[cfg(target_os = "macos")]
+    device: Device,
     #[cfg(target_os = "macos")]
     command_queue: CommandQueue,
     #[cfg(target_os = "macos")]
@@ -26,10 +33,17 @@ pub struct MetalRenderer {
     #[cfg(target_os = "macos")]
     pipeline: RenderPipelineState,
     #[cfg(target_os = "macos")]
+    overlay_pipeline: RenderPipelineState,
+    #[cfg(target_os = "macos")]
     texture_cache: CVMetalTextureCacheRef,
+    #[cfg(target_os = "macos")]
+    overlay_texture: std::sync::Mutex<Option<Texture>>,
+    #[cfg(target_os = "macos")]
+    overlay_bgra: std::sync::Mutex<Vec<u8>>,
     #[cfg(not(target_os = "macos"))]
     linux: std::sync::Mutex<LinuxRendererState>,
     rotation: AtomicU32,
+    scale_bits: AtomicU32,
 }
 
 impl MetalRenderer {
@@ -80,6 +94,29 @@ impl MetalRenderer {
             .new_render_pipeline_state(&descriptor)
             .map_err(|error| anyhow::anyhow!("Metal pipeline creation failed: {error}"))?;
 
+        let ov_desc = RenderPipelineDescriptor::new();
+        let ov_vertex = shader
+            .get_function("overlay_vertex", None)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        let ov_fragment = shader
+            .get_function("overlay_fragment", None)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        ov_desc.set_vertex_function(Some(&ov_vertex));
+        ov_desc.set_fragment_function(Some(&ov_fragment));
+        let ov_att = ov_desc
+            .color_attachments()
+            .object_at(0)
+            .expect("overlay color attachment");
+        ov_att.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+        ov_att.set_blending_enabled(true);
+        ov_att.set_source_rgb_blend_factor(MTLBlendFactor::SourceAlpha);
+        ov_att.set_destination_rgb_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
+        ov_att.set_source_alpha_blend_factor(MTLBlendFactor::One);
+        ov_att.set_destination_alpha_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
+        let overlay_pipeline = device
+            .new_render_pipeline_state(&ov_desc)
+            .map_err(|error| anyhow::anyhow!("Metal overlay pipeline creation failed: {error}"))?;
+
         let mut texture_cache = ptr::null_mut();
         let status = unsafe {
             CVMetalTextureCacheCreate(
@@ -94,12 +131,18 @@ impl MetalRenderer {
             bail!("CVMetalTextureCacheCreate failed with status {status}");
         }
 
+        let scale_f32 = (window.scale_factor() as f32).clamp(0.75, 3.0);
         let renderer = Self {
+            device: device.clone(),
             command_queue: device.new_command_queue(),
             layer,
             pipeline,
+            overlay_pipeline,
             texture_cache,
+            overlay_texture: std::sync::Mutex::new(None),
+            overlay_bgra: std::sync::Mutex::new(Vec::new()),
             rotation: AtomicU32::new(DisplayRotation::Portrait.shader_mode()),
+            scale_bits: AtomicU32::new(scale_f32.to_bits()),
         };
         renderer.resize(window.inner_size().width, window.inner_size().height);
         Ok(renderer)
@@ -107,11 +150,22 @@ impl MetalRenderer {
 
     #[cfg(not(target_os = "macos"))]
     pub fn new(window: &winit::window::Window) -> Result<Self> {
-        let state = LinuxRendererState::new(window)?;
+        let scale_f32 = (window.scale_factor() as f32).clamp(0.75, 3.0);
+        let state = LinuxRendererState::new(window, scale_f32)?;
         Ok(Self {
             linux: std::sync::Mutex::new(state),
             rotation: AtomicU32::new(DisplayRotation::Portrait.shader_mode()),
+            scale_bits: AtomicU32::new(scale_f32.to_bits()),
         })
+    }
+
+    pub fn set_scale_factor(&self, scale: f32) {
+        let s = scale.clamp(0.75, 3.0);
+        self.scale_bits.store(s.to_bits(), Ordering::Relaxed);
+        #[cfg(not(target_os = "macos"))]
+        if let Ok(mut state) = self.linux.lock() {
+            state.set_scale_factor(s);
+        }
     }
 
     pub fn set_rotation(&self, rotation: DisplayRotation) {
@@ -130,6 +184,95 @@ impl MetalRenderer {
     }
 
     pub fn render_frame(&self, frame: &DecodedFrame) -> Result<()> {
+        self.render_frame_inner(frame, false)
+    }
+
+    pub fn render_frame_with_overlay(
+        &self,
+        frame: &DecodedFrame,
+        overlay: &mut MirrorOverlay,
+        input: MirrorOverlayInput,
+    ) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let has_overlay = self.upload_macos_overlay(overlay, input);
+            self.render_frame_inner(frame, has_overlay)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let rotation = DisplayRotation::from_shader_mode(self.rotation.load(Ordering::Relaxed));
+            if let Ok(mut state) = self.linux.lock() {
+                state.render_frame_with_overlay(frame, rotation, Some((overlay, input)))?;
+            }
+            Ok(())
+        }
+    }
+
+    pub fn redraw_cached_overlay(
+        &self,
+        frame_fallback: Option<&DecodedFrame>,
+        overlay: &mut MirrorOverlay,
+        input: MirrorOverlayInput,
+    ) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(frame) = frame_fallback {
+                return self.render_frame_with_overlay(frame, overlay, input);
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let rotation = DisplayRotation::from_shader_mode(self.rotation.load(Ordering::Relaxed));
+            if let Ok(mut state) = self.linux.lock() {
+                state.redraw_cached_overlay(frame_fallback, rotation, overlay, input)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn upload_macos_overlay(&self, overlay: &mut MirrorOverlay, input: MirrorOverlayInput) -> bool {
+        if !overlay.has_visible_overlay() {
+            return false;
+        }
+        let dsize = self.layer.drawable_size();
+        let w = (dsize.width.round() as u32).max(1);
+        let h = (dsize.height.round() as u32).max(1);
+        let scale = f32::from_bits(self.scale_bits.load(Ordering::Relaxed)).clamp(0.75, 3.0);
+        let canvas = overlay.render_transparent_overlay(w as usize, h as usize, scale, input);
+        let Ok(mut bgra) = self.overlay_bgra.lock() else {
+            return false;
+        };
+        canvas.write_bgra8_bytes(&mut bgra);
+        let Ok(mut slot) = self.overlay_texture.lock() else {
+            return false;
+        };
+        let needs_alloc = slot
+            .as_ref()
+            .is_none_or(|tex| tex.width() as u32 != w || tex.height() as u32 != h);
+        if needs_alloc {
+            let desc = TextureDescriptor::new();
+            desc.set_texture_type(MTLTextureType::D2);
+            desc.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+            desc.set_width(w as u64);
+            desc.set_height(h as u64);
+            desc.set_usage(MTLTextureUsage::ShaderRead);
+            *slot = Some(self.device.new_texture(&desc));
+        }
+        if let Some(tex) = slot.as_ref() {
+            tex.replace_region(
+                MTLRegion::new_2d(0, 0, w as u64, h as u64),
+                0,
+                bgra.as_ptr().cast(),
+                (w as u64) * 4,
+            );
+            return true;
+        }
+        false
+    }
+
+    fn render_frame_inner(&self, frame: &DecodedFrame, draw_overlay: bool) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
             objc::rc::autoreleasepool(|| -> Result<()> {
@@ -196,6 +339,25 @@ impl MetalRenderer {
                     (&shader_rot as *const u32).cast(),
                 );
                 encoder.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
+
+                if draw_overlay {
+                    if let Ok(slot) = self.overlay_texture.lock() {
+                        if let Some(ov_tex) = slot.as_ref() {
+                            encoder.set_render_pipeline_state(&self.overlay_pipeline);
+                            encoder.set_viewport(MTLViewport {
+                                originX: 0.0,
+                                originY: 0.0,
+                                width: drawable_size.width,
+                                height: drawable_size.height,
+                                znear: 0.0,
+                                zfar: 1.0,
+                            });
+                            encoder.set_fragment_texture(0, Some(ov_tex.as_ref()));
+                            encoder.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
+                        }
+                    }
+                }
+
                 encoder.end_encoding();
                 command.present_drawable(drawable);
                 command.commit();
@@ -204,6 +366,7 @@ impl MetalRenderer {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = draw_overlay;
             let rotation = DisplayRotation::from_shader_mode(self.rotation.load(Ordering::Relaxed));
             if let Ok(mut state) = self.linux.lock() {
                 state.render_frame(frame, rotation)?;
@@ -304,6 +467,15 @@ fragment float4 video_fragment(Out in [[stage_in]], texture2d<float> yTex [[text
                         y - 0.1873 * uv.x - 0.4681 * uv.y,
                         y + 1.8556 * uv.x);
     return float4(rgb, 1.0);
+}
+vertex Out overlay_vertex(uint id [[vertex_id]]) {
+    float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    float2 uvs[3] = { float2(0.0, 1.0), float2(2.0, 1.0), float2(0.0, -1.0) };
+    return { float4(positions[id], 0.0, 1.0), uvs[id] };
+}
+fragment float4 overlay_fragment(Out in [[stage_in]], texture2d<float> ovTex [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear);
+    return ovTex.sample(s, in.uv);
 }
 "#;
 
@@ -560,26 +732,6 @@ mod linux_impl {
                 );
                 (self.x_flush)(self.display);
             }
-        }
-
-        fn present(&mut self, frame: &DecodedFrame, rotation: DisplayRotation) -> Result<()> {
-            if self.image.is_null() || self.pixel_buf.is_null() {
-                return Ok(());
-            }
-            let Some(cpu) = frame.cpu_frame() else {
-                return Ok(());
-            };
-            let len = (self.width as usize) * (self.height as usize);
-            let dst = unsafe { std::slice::from_raw_parts_mut(self.pixel_buf, len) };
-            render_nv12_to_xrgb(
-                cpu,
-                rotation,
-                self.width as usize,
-                self.height as usize,
-                dst,
-            );
-            self.flush_image();
-            Ok(())
         }
 
         fn present_xrgb(&mut self, pixels: &[u32], width: u32, height: u32) -> Result<()> {
@@ -949,30 +1101,6 @@ mod linux_impl {
             }
         }
 
-        fn present(&mut self, frame: &DecodedFrame, rotation: DisplayRotation) -> Result<()> {
-            if self.mmap_ptr.is_null() || self.buffers[self.slot].is_null() {
-                return Ok(());
-            }
-            let Some(cpu) = frame.cpu_frame() else {
-                return Ok(());
-            };
-            let pixels = (self.width as usize) * (self.height as usize);
-            let frame_bytes = pixels * 4;
-            let offset = self.slot * frame_bytes;
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(self.mmap_ptr.add(offset).cast::<u32>(), pixels)
-            };
-            render_nv12_to_xrgb(
-                cpu,
-                rotation,
-                self.width as usize,
-                self.height as usize,
-                dst,
-            );
-            self.commit_current_slot();
-            Ok(())
-        }
-
         fn present_xrgb(&mut self, pixels: &[u32], width: u32, height: u32) -> Result<()> {
             let w = width.max(1);
             let h = height.max(1);
@@ -1017,10 +1145,14 @@ mod linux_impl {
 
     pub struct LinuxRendererState {
         backend: LinuxBackend,
+        scale_factor: f32,
+        cached_video: Vec<u32>,
+        cached_dims: (u32, u32),
+        compose_buf: Vec<u32>,
     }
 
     impl LinuxRendererState {
-        pub fn new(window: &winit::window::Window) -> Result<Self> {
+        pub fn new(window: &winit::window::Window, scale_factor: f32) -> Result<Self> {
             use winit::raw_window_handle::{
                 HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
             };
@@ -1057,7 +1189,25 @@ mod linux_impl {
                     LinuxBackend::Null
                 }
             };
-            Ok(Self { backend })
+            Ok(Self {
+                backend,
+                scale_factor,
+                cached_video: Vec::new(),
+                cached_dims: (0, 0),
+                compose_buf: Vec::new(),
+            })
+        }
+
+        fn dimensions(&self) -> (u32, u32) {
+            match &self.backend {
+                LinuxBackend::Wayland(w) => (w.width.max(1), w.height.max(1)),
+                LinuxBackend::X11(x) => (x.width.max(1), x.height.max(1)),
+                LinuxBackend::Null => (1, 1),
+            }
+        }
+
+        pub fn set_scale_factor(&mut self, scale: f32) {
+            self.scale_factor = scale;
         }
 
         pub fn resize(&mut self, width: u32, height: u32) {
@@ -1073,19 +1223,92 @@ mod linux_impl {
             frame: &DecodedFrame,
             rotation: DisplayRotation,
         ) -> Result<()> {
-            match &mut self.backend {
-                LinuxBackend::Wayland(w) => w.present(frame, rotation),
-                LinuxBackend::X11(x) => x.present(frame, rotation),
+            self.render_frame_with_overlay(frame, rotation, None)
+        }
+
+        pub fn render_frame_with_overlay(
+            &mut self,
+            frame: &DecodedFrame,
+            rotation: DisplayRotation,
+            overlay: Option<(&mut super::MirrorOverlay, super::MirrorOverlayInput)>,
+        ) -> Result<()> {
+            let Some(cpu) = frame.cpu_frame() else {
+                return Ok(());
+            };
+            let (w, h) = self.dimensions();
+            let len = (w as usize) * (h as usize);
+            self.cached_video.resize(len, CLEAR_XRGB);
+            render_nv12_to_xrgb(
+                cpu,
+                rotation,
+                w as usize,
+                h as usize,
+                &mut self.cached_video,
+            );
+            self.cached_dims = (w, h);
+            if let Some((ov, input)) = overlay {
+                if ov.has_visible_overlay() {
+                    self.compose_buf.resize(len, CLEAR_XRGB);
+                    self.compose_buf.copy_from_slice(&self.cached_video);
+                    ov.composite_over_xrgb(
+                        &mut self.compose_buf,
+                        w as usize,
+                        h as usize,
+                        self.scale_factor,
+                        input,
+                    );
+                    return Self::present_backend_xrgb(&mut self.backend, &self.compose_buf, w, h);
+                }
+            }
+            Self::present_backend_xrgb(&mut self.backend, &self.cached_video, w, h)
+        }
+
+        pub fn redraw_cached_overlay(
+            &mut self,
+            frame_fallback: Option<&DecodedFrame>,
+            rotation: DisplayRotation,
+            ov: &mut super::MirrorOverlay,
+            input: super::MirrorOverlayInput,
+        ) -> Result<()> {
+            let (w, h) = self.dimensions();
+            let len = (w as usize) * (h as usize);
+            if self.cached_dims != (w, h) || self.cached_video.len() != len {
+                if let Some(frame) = frame_fallback {
+                    return self.render_frame_with_overlay(frame, rotation, Some((ov, input)));
+                }
+                return Ok(());
+            }
+            if ov.has_visible_overlay() {
+                self.compose_buf.resize(len, CLEAR_XRGB);
+                self.compose_buf.copy_from_slice(&self.cached_video);
+                ov.composite_over_xrgb(
+                    &mut self.compose_buf,
+                    w as usize,
+                    h as usize,
+                    self.scale_factor,
+                    input,
+                );
+                Self::present_backend_xrgb(&mut self.backend, &self.compose_buf, w, h)
+            } else {
+                Self::present_backend_xrgb(&mut self.backend, &self.cached_video, w, h)
+            }
+        }
+
+        fn present_backend_xrgb(
+            backend: &mut LinuxBackend,
+            pixels: &[u32],
+            width: u32,
+            height: u32,
+        ) -> Result<()> {
+            match backend {
+                LinuxBackend::Wayland(w) => w.present_xrgb(pixels, width, height),
+                LinuxBackend::X11(x) => x.present_xrgb(pixels, width, height),
                 LinuxBackend::Null => Ok(()),
             }
         }
 
         pub fn present_xrgb(&mut self, pixels: &[u32], width: u32, height: u32) -> Result<()> {
-            match &mut self.backend {
-                LinuxBackend::Wayland(w) => w.present_xrgb(pixels, width, height),
-                LinuxBackend::X11(x) => x.present_xrgb(pixels, width, height),
-                LinuxBackend::Null => Ok(()),
-            }
+            Self::present_backend_xrgb(&mut self.backend, pixels, width, height)
         }
     }
 

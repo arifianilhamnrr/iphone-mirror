@@ -1,5 +1,5 @@
 // language: Rust, file: src/ui/launcher.rs, target: Linux (Wayland & X11)
-//! Native Glassmorphism Launcher UI for Linux, matching the macOS SwiftUI launcher.
+//! Liquid Glass Launcher UI for Linux, synchronized with `DESIGN.md`.
 
 use crate::{
     airplay::rtsp::AirPlayResolution,
@@ -16,6 +16,10 @@ use crate::{
     protocol::display_client::StreamBitratePreset,
     transport::device_scanner::TransportPreference,
     ui::{
+        glass::{
+            palette, BackdropCache, Canvas, ColorRgba, FontFaceKind, FontRenderer, GlassMaterial,
+            GlassQuality, GlassState, Rect,
+        },
         metal_renderer::MetalRenderer,
         tray::{
             spawn_linux_tray, LinuxTrayHandle, TrayCommand, TrayEvent, TrayMenuState,
@@ -26,18 +30,15 @@ use crate::{
         check_github_updates, install_github_update, spawn_detached_relaunch, AvailableUpdate,
     },
 };
-use ab_glyph_rasterizer::{point, Rasterizer};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     env, fs,
     path::PathBuf,
     process::Stdio,
-    sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use ttf_parser::{Face, OutlineBuilder};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalPosition, LogicalSize},
@@ -47,14 +48,14 @@ use winit::{
     window::{CursorIcon, Window, WindowId},
 };
 
-const WINDOW_WIDTH: f32 = 860.0;
-const WINDOW_HEIGHT: f32 = 560.0;
-const MIN_WIDTH: f32 = 780.0;
-const MIN_HEIGHT: f32 = 520.0;
-const SIDEBAR_WIDTH: f32 = 268.0;
-const OUTER_PAD: f32 = 18.0;
-const TOP_PAD: f32 = 20.0;
-const PANEL_GAP: f32 = 16.0;
+const WINDOW_WIDTH: f32 = 880.0;
+const WINDOW_HEIGHT: f32 = 580.0;
+const MIN_WIDTH: f32 = 520.0;
+const MIN_HEIGHT: f32 = 480.0;
+const SIDEBAR_WIDTH: f32 = 286.0;
+const OUTER_PAD: f32 = 14.0;
+const TOP_PAD: f32 = 14.0;
+const PANEL_GAP: f32 = 14.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherSettings {
@@ -72,6 +73,10 @@ pub struct LauncherSettings {
     pub airplay_resolution: AirPlayResolution,
     #[serde(default = "default_60")]
     pub airplay_fps: u32,
+    #[serde(default = "default_true")]
+    pub show_mirror_toolbar: bool,
+    #[serde(default)]
+    pub glass_quality: GlassQuality,
     #[serde(default)]
     pub notifications: NotificationSettings,
 }
@@ -94,6 +99,8 @@ impl Default for LauncherSettings {
             stream_bitrate: StreamBitratePreset::Auto,
             airplay_resolution: AirPlayResolution::R1080p,
             airplay_fps: 60,
+            show_mirror_toolbar: true,
+            glass_quality: GlassQuality::Full,
             notifications: NotificationSettings::default(),
         }
     }
@@ -334,6 +341,8 @@ enum HitAction {
     ToggleAutoRotate,
     ToggleAutoCheckUpdates,
     ToggleKeepInTray,
+    ToggleShowMirrorToolbar,
+    CycleGlassQuality,
     SettingsCheckUpdates,
     SettingsSelectTransport(TransportPreference),
     SettingsSelectBitrate(StreamBitratePreset),
@@ -341,1005 +350,22 @@ enum HitAction {
     SettingsToggleAirplayFps,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Rect {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-}
-
-impl Rect {
-    fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { x, y, w, h }
-    }
-
-    fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
-
 struct HitRegion {
     rect: Rect,
     action: HitAction,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ColorRgba {
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-}
-
-impl ColorRgba {
-    const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
-        Self { r, g, b, a }
-    }
-
-    const fn rgb(r: f32, g: f32, b: f32) -> Self {
-        Self { r, g, b, a: 1.0 }
-    }
-
-    const fn white(a: f32) -> Self {
-        Self {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a,
-        }
-    }
-
-    const fn black(a: f32) -> Self {
-        Self {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a,
-        }
-    }
-
-    fn with_alpha(self, alpha: f32) -> Self {
-        Self {
-            a: (self.a * alpha).clamp(0.0, 1.0),
-            ..self
-        }
-    }
-
-    fn lerp(self, other: Self, t: f32) -> Self {
-        let t = t.clamp(0.0, 1.0);
-        Self {
-            r: self.r + (other.r - self.r) * t,
-            g: self.g + (other.g - self.g) * t,
-            b: self.b + (other.b - self.b) * t,
-            a: self.a + (other.a - self.a) * t,
-        }
-    }
-
-    fn to_xrgb(self) -> u32 {
-        let r = (self.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-        let g = (self.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-        let b = (self.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-        0xFF00_0000 | (r << 16) | (g << 8) | b
-    }
-
-    fn blend_pixel(dst: u32, src: Self) -> u32 {
-        let a = src.a.clamp(0.0, 1.0);
-        if a <= 0.001 {
-            return dst;
-        }
-        if a >= 0.999 {
-            return src.to_xrgb();
-        }
-        let dr = ((dst >> 16) & 0xFF) as f32 / 255.0;
-        let dg = ((dst >> 8) & 0xFF) as f32 / 255.0;
-        let db = (dst & 0xFF) as f32 / 255.0;
-        let inv = 1.0 - a;
-        let r = ((src.r * a + dr * inv).clamp(0.0, 1.0) * 255.0).round() as u32;
-        let g = ((src.g * a + dg * inv).clamp(0.0, 1.0) * 255.0).round() as u32;
-        let b = ((src.b * a + db * inv).clamp(0.0, 1.0) * 255.0).round() as u32;
-        0xFF00_0000 | (r << 16) | (g << 8) | b
+fn mode_index(t: TransportPreference) -> f32 {
+    match t {
+        TransportPreference::Auto => 0.0,
+        TransportPreference::Usb => 1.0,
+        TransportPreference::Wifi => 2.0,
+        TransportPreference::Airplay => 3.0,
     }
 }
 
 // ============================================================================
-// Pure-Rust Font Loader & Glyph Cache (ttf-parser + ab_glyph_rasterizer)
-// ============================================================================
-
-struct RasterizedGlyph {
-    width: usize,
-    height: usize,
-    offset_x: i32,
-    offset_y: i32,
-    advance_px: f32,
-    bitmap: Vec<u8>,
-}
-
-struct ContourSink {
-    rasterizer: Rasterizer,
-    scale: f32,
-    x_shift: f32,
-    y_shift: f32,
-    start: ab_glyph_rasterizer::Point,
-    last: ab_glyph_rasterizer::Point,
-    has_point: bool,
-}
-
-impl ContourSink {
-    fn map(&self, x: f32, y: f32) -> ab_glyph_rasterizer::Point {
-        point(x * self.scale + self.x_shift, self.y_shift - y * self.scale)
-    }
-}
-
-impl OutlineBuilder for ContourSink {
-    fn move_to(&mut self, x: f32, y: f32) {
-        let p = self.map(x, y);
-        self.start = p;
-        self.last = p;
-        self.has_point = true;
-    }
-
-    fn line_to(&mut self, x: f32, y: f32) {
-        let p = self.map(x, y);
-        if self.has_point {
-            self.rasterizer.draw_line(self.last, p);
-        }
-        self.last = p;
-    }
-
-    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        let p1 = self.map(x1, y1);
-        let p2 = self.map(x, y);
-        if self.has_point {
-            self.rasterizer.draw_quad(self.last, p1, p2);
-        }
-        self.last = p2;
-    }
-
-    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        let p1 = self.map(x1, y1);
-        let p2 = self.map(x2, y2);
-        let p3 = self.map(x, y);
-        if self.has_point {
-            self.rasterizer.draw_cubic(self.last, p1, p2, p3);
-        }
-        self.last = p3;
-    }
-
-    fn close(&mut self) {
-        if self.has_point && (self.last.x != self.start.x || self.last.y != self.start.y) {
-            self.rasterizer.draw_line(self.last, self.start);
-        }
-        self.last = self.start;
-    }
-}
-
-struct FontRenderer {
-    regular_data: Option<Vec<u8>>,
-    bold_data: Option<Vec<u8>>,
-    cache: HashMap<(char, u16, bool), Arc<RasterizedGlyph>>,
-}
-
-impl FontRenderer {
-    fn new() -> Self {
-        let regular_data = Self::load_font_bytes(false);
-        let bold_data = Self::load_font_bytes(true).or_else(|| regular_data.clone());
-        Self {
-            regular_data,
-            bold_data,
-            cache: HashMap::new(),
-        }
-    }
-
-    fn load_font_bytes(bold: bool) -> Option<Vec<u8>> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(home) = env::var_os("HOME") {
-            let user_fonts = PathBuf::from(home).join(".local/share/fonts");
-            if bold {
-                candidates.push(user_fonts.join("SF-Pro-Display-Semibold.otf"));
-                candidates.push(user_fonts.join("SF-Pro-Display-Bold.otf"));
-                candidates.push(user_fonts.join("SF-Pro-Text-Semibold.otf"));
-                candidates.push(user_fonts.join("Inter-SemiBold.ttf"));
-                candidates.push(user_fonts.join("Inter-Bold.ttf"));
-            } else {
-                candidates.push(user_fonts.join("SF-Pro-Display-Regular.otf"));
-                candidates.push(user_fonts.join("SF-Pro-Text-Regular.otf"));
-                candidates.push(user_fonts.join("Inter-Regular.ttf"));
-            }
-        }
-
-        if let Some(fc_path) = Self::fc_match_path(bold) {
-            candidates.push(fc_path);
-        }
-
-        let system_paths = if bold {
-            [
-                "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-                "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
-                "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            ]
-        } else {
-            [
-                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-                "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
-                "/usr/share/fonts/TTF/DejaVuSans.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-            ]
-        };
-        for p in system_paths {
-            candidates.push(PathBuf::from(p));
-        }
-
-        for path in candidates {
-            if let Ok(bytes) = fs::read(&path) {
-                if Face::parse(&bytes, 0).is_ok() {
-                    return Some(bytes);
-                }
-            }
-        }
-        None
-    }
-
-    fn fc_match_path(bold: bool) -> Option<PathBuf> {
-        let pattern = if bold {
-            "sans-serif:weight=bold"
-        } else {
-            "sans-serif"
-        };
-        let output = std::process::Command::new("fc-match")
-            .args(["-f", "%{file}", pattern])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if s.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(s))
-        }
-    }
-
-    fn get_glyph(&mut self, ch: char, px_size: f32, bold: bool) -> Option<Arc<RasterizedGlyph>> {
-        let key_px = px_size.round().clamp(6.0, 200.0) as u16;
-        let key = (ch, key_px, bold);
-        if let Some(cached) = self.cache.get(&key) {
-            return Some(cached.clone());
-        }
-        let data = if bold {
-            self.bold_data.as_deref()
-        } else {
-            self.regular_data.as_deref()
-        }?;
-        let face = Face::parse(data, 0).ok()?;
-        let units_per_em = face.units_per_em() as f32;
-        if units_per_em <= 0.0 {
-            return None;
-        }
-        let scale = (key_px as f32) / units_per_em;
-        let glyph_id = face.glyph_index(ch).or_else(|| face.glyph_index('?'))?;
-        let advance_px = face
-            .glyph_hor_advance(glyph_id)
-            .map(|a| a as f32 * scale)
-            .unwrap_or(key_px as f32 * 0.5);
-
-        let Some(bbox) = face.glyph_bounding_box(glyph_id) else {
-            let empty = Arc::new(RasterizedGlyph {
-                width: 0,
-                height: 0,
-                offset_x: 0,
-                offset_y: 0,
-                advance_px,
-                bitmap: Vec::new(),
-            });
-            self.cache.insert(key, empty.clone());
-            return Some(empty);
-        };
-
-        let min_x = (bbox.x_min as f32 * scale).floor() as i32;
-        let max_x = (bbox.x_max as f32 * scale).ceil() as i32;
-        let min_y = (-bbox.y_max as f32 * scale).floor() as i32;
-        let max_y = (-bbox.y_min as f32 * scale).ceil() as i32;
-        let width = ((max_x - min_x) + 2).max(1) as usize;
-        let height = ((max_y - min_y) + 2).max(1) as usize;
-        let x_shift = (-min_x + 1) as f32;
-        let y_shift = (-min_y + 1) as f32;
-
-        let mut sink = ContourSink {
-            rasterizer: Rasterizer::new(width, height),
-            scale,
-            x_shift,
-            y_shift,
-            start: point(0.0, 0.0),
-            last: point(0.0, 0.0),
-            has_point: false,
-        };
-        let _ = face.outline_glyph(glyph_id, &mut sink);
-        let mut bitmap = vec![0_u8; width * height];
-        sink.rasterizer.for_each_pixel(|idx, alpha| {
-            if idx < bitmap.len() {
-                bitmap[idx] = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
-        });
-
-        let glyph = Arc::new(RasterizedGlyph {
-            width,
-            height,
-            offset_x: min_x - 1,
-            offset_y: min_y - 1,
-            advance_px,
-            bitmap,
-        });
-        self.cache.insert(key, glyph.clone());
-        Some(glyph)
-    }
-
-    fn measure_text(&mut self, text: &str, px_size: f32, bold: bool) -> f32 {
-        let mut width = 0.0_f32;
-        for ch in text.chars() {
-            if let Some(g) = self.get_glyph(ch, px_size, bold) {
-                width += g.advance_px;
-            } else {
-                width += px_size * 0.56;
-            }
-        }
-        width
-    }
-
-    fn truncate_to_width(&mut self, text: &str, px_size: f32, bold: bool, max_w: f32) -> String {
-        if self.measure_text(text, px_size, bold) <= max_w {
-            return text.to_string();
-        }
-        let ellipsis = "…";
-        let ell_w = self.measure_text(ellipsis, px_size, bold);
-        let mut out = String::new();
-        let mut w = 0.0;
-        for ch in text.chars() {
-            let cw = self
-                .get_glyph(ch, px_size, bold)
-                .map(|g| g.advance_px)
-                .unwrap_or(px_size * 0.56);
-            if w + cw + ell_w > max_w {
-                break;
-            }
-            w += cw;
-            out.push(ch);
-        }
-        out.push_str(ellipsis);
-        out
-    }
-
-    fn wrap_lines(&mut self, text: &str, px_size: f32, bold: bool, max_w: f32) -> Vec<String> {
-        let mut lines = Vec::new();
-        let mut current = String::new();
-        for word in text.split_whitespace() {
-            let candidate = if current.is_empty() {
-                word.to_string()
-            } else {
-                format!("{current} {word}")
-            };
-            if self.measure_text(&candidate, px_size, bold) <= max_w || current.is_empty() {
-                current = candidate;
-            } else {
-                lines.push(current);
-                current = word.to_string();
-            }
-        }
-        if !current.is_empty() {
-            lines.push(current);
-        }
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-        lines
-    }
-}
-
-// ============================================================================
-// Software 2D Anti-Aliased Canvas for Glassmorphism UI
-// ============================================================================
-
-struct Canvas {
-    width: usize,
-    height: usize,
-    scale: f32,
-    pixels: Vec<u32>,
-}
-
-impl Canvas {
-    fn new(width: usize, height: usize, scale: f32) -> Self {
-        let w = width.max(1);
-        let h = height.max(1);
-        Self {
-            width: w,
-            height: h,
-            scale: scale.max(0.5),
-            pixels: vec![0xFF16_171B; w * h],
-        }
-    }
-
-    fn clear_ambient_backdrop(&mut self) {
-        let w = self.width as f32;
-        let h = self.height as f32;
-        let top_left = ColorRgba::rgb(0.078, 0.086, 0.112);
-        let bottom_right = ColorRgba::rgb(0.062, 0.068, 0.088);
-        let glow_center_x = w * 0.66;
-        let glow_center_y = h * 0.42;
-        let glow_radius = (w.max(h) * 0.48).max(1.0);
-
-        for y in 0..self.height {
-            let ty = y as f32 / h.max(1.0);
-            let row = &mut self.pixels[y * self.width..(y + 1) * self.width];
-            for (x, pixel) in row.iter_mut().enumerate() {
-                let tx = x as f32 / w.max(1.0);
-                let mut c = top_left.lerp(bottom_right, (tx * 0.45 + ty * 0.55).clamp(0.0, 1.0));
-                let dx = x as f32 - glow_center_x;
-                let dy = y as f32 - glow_center_y;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist < glow_radius {
-                    let g = 1.0 - dist / glow_radius;
-                    let g = g * g * 0.075;
-                    c.r += 0.20 * g;
-                    c.g += 0.48 * g;
-                    c.b += 0.96 * g;
-                }
-                *pixel = c.to_xrgb();
-            }
-        }
-    }
-
-    fn blend_at(&mut self, px: i32, py: i32, color: ColorRgba) {
-        if px < 0 || py < 0 || px >= self.width as i32 || py >= self.height as i32 {
-            return;
-        }
-        let idx = (py as usize) * self.width + (px as usize);
-        self.pixels[idx] = ColorRgba::blend_pixel(self.pixels[idx], color);
-    }
-
-    fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
-        let qx = (px - cx).abs() - (hw - r);
-        let qy = (py - cy).abs() - (hh - r);
-        let out_x = qx.max(0.0);
-        let out_y = qy.max(0.0);
-        (out_x * out_x + out_y * out_y).sqrt() + qx.max(qy).min(0.0) - r
-    }
-
-    fn fill_rounded_rect_gradient(
-        &mut self,
-        rect: Rect,
-        radius: f32,
-        top_left: ColorRgba,
-        bottom_right: ColorRgba,
-    ) {
-        let s = self.scale;
-        let x0 = rect.x * s;
-        let y0 = rect.y * s;
-        let w = rect.w * s;
-        let h = rect.h * s;
-        if w <= 0.5 || h <= 0.5 {
-            return;
-        }
-        let r = (radius * s).min(w * 0.5).min(h * 0.5);
-        let cx = x0 + w * 0.5;
-        let cy = y0 + h * 0.5;
-        let hw = w * 0.5;
-        let hh = h * 0.5;
-
-        let min_x = (x0.floor() as i32 - 1).max(0);
-        let max_x = ((x0 + w).ceil() as i32 + 1).min(self.width as i32 - 1);
-        let min_y = (y0.floor() as i32 - 1).max(0);
-        let max_y = ((y0 + h).ceil() as i32 + 1).min(self.height as i32 - 1);
-
-        for py in min_y..=max_y {
-            let fy = py as f32 + 0.5;
-            let ty = ((fy - y0) / h).clamp(0.0, 1.0);
-            for px in min_x..=max_x {
-                let fx = px as f32 + 0.5;
-                let d = Self::rounded_rect_sdf(fx, fy, cx, cy, hw, hh, r);
-                if d < 0.75 {
-                    let aa = (0.75 - d).clamp(0.0, 1.0);
-                    let tx = ((fx - x0) / w).clamp(0.0, 1.0);
-                    let col = top_left.lerp(bottom_right, (tx + ty) * 0.5).with_alpha(aa);
-                    self.blend_at(px, py, col);
-                }
-            }
-        }
-    }
-
-    fn fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: ColorRgba) {
-        self.fill_rounded_rect_gradient(rect, radius, color, color);
-    }
-
-    fn stroke_rounded_rect_gradient(
-        &mut self,
-        rect: Rect,
-        radius: f32,
-        stroke_w: f32,
-        top_left: ColorRgba,
-        bottom_right: ColorRgba,
-    ) {
-        let s = self.scale;
-        let x0 = rect.x * s;
-        let y0 = rect.y * s;
-        let w = rect.w * s;
-        let h = rect.h * s;
-        if w <= 0.5 || h <= 0.5 {
-            return;
-        }
-        let r = (radius * s).min(w * 0.5).min(h * 0.5);
-        let half_sw = (stroke_w * s).max(1.0) * 0.5;
-        let cx = x0 + w * 0.5;
-        let cy = y0 + h * 0.5;
-        let hw = w * 0.5 - half_sw;
-        let hh = h * 0.5 - half_sw;
-
-        let min_x = (x0.floor() as i32 - 2).max(0);
-        let max_x = ((x0 + w).ceil() as i32 + 2).min(self.width as i32 - 1);
-        let min_y = (y0.floor() as i32 - 2).max(0);
-        let max_y = ((y0 + h).ceil() as i32 + 2).min(self.height as i32 - 1);
-
-        for py in min_y..=max_y {
-            let fy = py as f32 + 0.5;
-            let ty = ((fy - y0) / h).clamp(0.0, 1.0);
-            for px in min_x..=max_x {
-                let fx = px as f32 + 0.5;
-                let d = Self::rounded_rect_sdf(fx, fy, cx, cy, hw, hh, (r - half_sw).max(0.0));
-                let edge_dist = d.abs() - half_sw;
-                if edge_dist < 0.75 {
-                    let aa = (0.75 - edge_dist).clamp(0.0, 1.0);
-                    let tx = ((fx - x0) / w).clamp(0.0, 1.0);
-                    let col = top_left.lerp(bottom_right, (tx + ty) * 0.5).with_alpha(aa);
-                    self.blend_at(px, py, col);
-                }
-            }
-        }
-    }
-
-    fn stroke_rounded_rect(&mut self, rect: Rect, radius: f32, stroke_w: f32, color: ColorRgba) {
-        self.stroke_rounded_rect_gradient(rect, radius, stroke_w, color, color);
-    }
-
-    fn draw_shadow_rounded_rect(&mut self, rect: Rect, radius: f32, spread: f32, opacity: f32) {
-        let s = self.scale;
-        let pad = spread * s;
-        let x0 = rect.x * s;
-        let y0 = (rect.y + 6.0) * s;
-        let w = rect.w * s;
-        let h = rect.h * s;
-        let r = (radius * s).min(w * 0.5).min(h * 0.5);
-        let cx = x0 + w * 0.5;
-        let cy = y0 + h * 0.5;
-        let hw = w * 0.5;
-        let hh = h * 0.5;
-
-        let min_x = ((x0 - pad).floor() as i32).max(0);
-        let max_x = ((x0 + w + pad).ceil() as i32).min(self.width as i32 - 1);
-        let min_y = ((y0 - pad).floor() as i32).max(0);
-        let max_y = ((y0 + h + pad).ceil() as i32).min(self.height as i32 - 1);
-
-        for py in min_y..=max_y {
-            let fy = py as f32 + 0.5;
-            for px in min_x..=max_x {
-                let fx = px as f32 + 0.5;
-                let d = Self::rounded_rect_sdf(fx, fy, cx, cy, hw, hh, r);
-                if d > -1.0 && d < pad {
-                    let t = (1.0 - (d.max(0.0) / pad.max(1.0))).clamp(0.0, 1.0);
-                    let alpha = t * t * opacity;
-                    self.blend_at(px, py, ColorRgba::black(alpha));
-                }
-            }
-        }
-    }
-
-    fn draw_glass_surface(&mut self, rect: Rect, radius: f32, tint_opacity: f32) {
-        self.draw_shadow_rounded_rect(rect, radius, 16.0, 0.28);
-        self.fill_rounded_rect(rect, radius, ColorRgba::rgba(0.115, 0.122, 0.145, 0.78));
-        self.fill_rounded_rect_gradient(
-            rect,
-            radius,
-            ColorRgba::white(tint_opacity + 0.06),
-            ColorRgba::white(tint_opacity * 0.4),
-        );
-        self.stroke_rounded_rect_gradient(
-            rect,
-            radius,
-            1.0,
-            ColorRgba::white(0.36),
-            ColorRgba::white(0.14),
-        );
-    }
-
-    fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: ColorRgba) {
-        let s = self.scale;
-        let pcx = cx * s;
-        let pcy = cy * s;
-        let pr = radius * s;
-        let min_x = ((pcx - pr).floor() as i32 - 1).max(0);
-        let max_x = ((pcx + pr).ceil() as i32 + 1).min(self.width as i32 - 1);
-        let min_y = ((pcy - pr).floor() as i32 - 1).max(0);
-        let max_y = ((pcy + pr).ceil() as i32 + 1).min(self.height as i32 - 1);
-
-        for py in min_y..=max_y {
-            let dy = (py as f32 + 0.5) - pcy;
-            for px in min_x..=max_x {
-                let dx = (px as f32 + 0.5) - pcx;
-                let d = (dx * dx + dy * dy).sqrt() - pr;
-                if d < 0.75 {
-                    let aa = (0.75 - d).clamp(0.0, 1.0);
-                    self.blend_at(px, py, color.with_alpha(aa));
-                }
-            }
-        }
-    }
-
-    fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, stroke_w: f32, color: ColorRgba) {
-        let s = self.scale;
-        let pcx = cx * s;
-        let pcy = cy * s;
-        let pr = radius * s;
-        let half_sw = (stroke_w * s).max(1.0) * 0.5;
-        let outer = pr + half_sw + 1.0;
-        let min_x = ((pcx - outer).floor() as i32).max(0);
-        let max_x = ((pcx + outer).ceil() as i32).min(self.width as i32 - 1);
-        let min_y = ((pcy - outer).floor() as i32).max(0);
-        let max_y = ((pcy + outer).ceil() as i32).min(self.height as i32 - 1);
-
-        for py in min_y..=max_y {
-            let dy = (py as f32 + 0.5) - pcy;
-            for px in min_x..=max_x {
-                let dx = (px as f32 + 0.5) - pcx;
-                let d = ((dx * dx + dy * dy).sqrt() - pr).abs() - half_sw;
-                if d < 0.75 {
-                    let aa = (0.75 - d).clamp(0.0, 1.0);
-                    self.blend_at(px, py, color.with_alpha(aa));
-                }
-            }
-        }
-    }
-
-    fn draw_radial_glow(&mut self, cx: f32, cy: f32, inner_r: f32, outer_r: f32, color: ColorRgba) {
-        let s = self.scale;
-        let pcx = cx * s;
-        let pcy = cy * s;
-        let ir = inner_r * s;
-        let or = outer_r * s;
-        let min_x = ((pcx - or).floor() as i32).max(0);
-        let max_x = ((pcx + or).ceil() as i32).min(self.width as i32 - 1);
-        let min_y = ((pcy - or).floor() as i32).max(0);
-        let max_y = ((pcy + or).ceil() as i32).min(self.height as i32 - 1);
-
-        for py in min_y..=max_y {
-            let dy = (py as f32 + 0.5) - pcy;
-            for px in min_x..=max_x {
-                let dx = (px as f32 + 0.5) - pcx;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist < or {
-                    let t = if dist <= ir {
-                        1.0
-                    } else {
-                        1.0 - ((dist - ir) / (or - ir).max(1.0))
-                    };
-                    self.blend_at(px, py, color.with_alpha(t * t));
-                }
-            }
-        }
-    }
-
-    fn draw_line_aa(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        stroke_w: f32,
-        color: ColorRgba,
-    ) {
-        let s = self.scale;
-        let ax = x0 * s;
-        let ay = y0 * s;
-        let bx = x1 * s;
-        let by = y1 * s;
-        let half_sw = (stroke_w * s).max(1.0) * 0.5;
-        let pad = half_sw + 1.5;
-        let min_x = (ax.min(bx) - pad).floor() as i32;
-        let max_x = (ax.max(bx) + pad).ceil() as i32;
-        let min_y = (ay.min(by) - pad).floor() as i32;
-        let max_y = (ay.max(by) + pad).ceil() as i32;
-
-        let abx = bx - ax;
-        let aby = by - ay;
-        let len_sq = abx * abx + aby * aby;
-
-        for py in min_y..=max_y {
-            let fy = py as f32 + 0.5;
-            for px in min_x..=max_x {
-                let fx = px as f32 + 0.5;
-                let t = if len_sq <= 1e-6 {
-                    0.0
-                } else {
-                    (((fx - ax) * abx + (fy - ay) * aby) / len_sq).clamp(0.0, 1.0)
-                };
-                let dx = fx - (ax + abx * t);
-                let dy = fy - (ay + aby * t);
-                let d = (dx * dx + dy * dy).sqrt() - half_sw;
-                if d < 0.75 {
-                    let aa = (0.75 - d).clamp(0.0, 1.0);
-                    self.blend_at(px, py, color.with_alpha(aa));
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text(
-        &mut self,
-        fonts: &mut FontRenderer,
-        text: &str,
-        x: f32,
-        y_top: f32,
-        size: f32,
-        bold: bool,
-        color: ColorRgba,
-    ) {
-        let px_size = size * self.scale;
-        let baseline_y = (y_top + size * 0.92) * self.scale;
-        let mut cursor_x = x * self.scale;
-
-        for ch in text.chars() {
-            if let Some(glyph) = fonts.get_glyph(ch, px_size, bold) {
-                let gx0 = cursor_x.round() as i32 + glyph.offset_x;
-                let gy0 = baseline_y.round() as i32 + glyph.offset_y;
-                for row in 0..glyph.height {
-                    let py = gy0 + row as i32;
-                    if py < 0 || py >= self.height as i32 {
-                        continue;
-                    }
-                    let row_offset = row * glyph.width;
-                    for col in 0..glyph.width {
-                        let alpha = glyph.bitmap[row_offset + col];
-                        if alpha == 0 {
-                            continue;
-                        }
-                        let px = gx0 + col as i32;
-                        if px < 0 || px >= self.width as i32 {
-                            continue;
-                        }
-                        let idx = (py as usize) * self.width + (px as usize);
-                        self.pixels[idx] = ColorRgba::blend_pixel(
-                            self.pixels[idx],
-                            color.with_alpha(alpha as f32 / 255.0),
-                        );
-                    }
-                }
-                cursor_x += glyph.advance_px;
-            } else {
-                cursor_x += px_size * 0.56;
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text_centered(
-        &mut self,
-        fonts: &mut FontRenderer,
-        text: &str,
-        center_x: f32,
-        y_top: f32,
-        size: f32,
-        bold: bool,
-        color: ColorRgba,
-    ) {
-        let w = fonts.measure_text(text, size, bold);
-        self.draw_text(fonts, text, center_x - w * 0.5, y_top, size, bold, color);
-    }
-
-    // ---- Crisp Vector Icons ------------------------------------------------
-
-    fn draw_icon_iphone(&mut self, cx: f32, cy: f32, h: f32, stroke: f32, color: ColorRgba) {
-        let w = h * 0.52;
-        let r = w * 0.22;
-        let rect = Rect::new(cx - w * 0.5, cy - h * 0.5, w, h);
-        self.stroke_rounded_rect(rect, r, stroke, color);
-        // Dynamic Island / notch pill
-        let island_w = w * 0.34;
-        let island_h = (h * 0.06).max(2.0);
-        self.fill_rounded_rect(
-            Rect::new(cx - island_w * 0.5, rect.y + h * 0.09, island_w, island_h),
-            island_h * 0.5,
-            color,
-        );
-        // Home indicator bar
-        let bar_w = w * 0.36;
-        self.draw_line_aa(
-            cx - bar_w * 0.5,
-            rect.y + h * 0.89,
-            cx + bar_w * 0.5,
-            rect.y + h * 0.89,
-            (stroke * 0.85).max(1.0),
-            color.with_alpha(0.8),
-        );
-    }
-
-    fn draw_icon_refresh(&mut self, cx: f32, cy: f32, r: f32, color: ColorRgba) {
-        let steps = 20;
-        let start = -0.3_f32;
-        let end = 4.6_f32;
-        for i in 0..steps {
-            let t0 = start + (end - start) * (i as f32 / steps as f32);
-            let t1 = start + (end - start) * ((i + 1) as f32 / steps as f32);
-            self.draw_line_aa(
-                cx + r * t0.cos(),
-                cy + r * t0.sin(),
-                cx + r * t1.cos(),
-                cy + r * t1.sin(),
-                1.5,
-                color,
-            );
-        }
-        let tip_x = cx + r * start.cos();
-        let tip_y = cy + r * start.sin();
-        self.draw_line_aa(tip_x, tip_y, tip_x - 3.2, tip_y - 0.8, 1.5, color);
-        self.draw_line_aa(tip_x, tip_y, tip_x + 0.8, tip_y - 3.2, 1.5, color);
-    }
-
-    fn draw_icon_gear(&mut self, cx: f32, cy: f32, r: f32, color: ColorRgba) {
-        self.stroke_circle(cx, cy, r * 0.58, 1.5, color);
-        self.stroke_circle(cx, cy, r * 0.24, 1.3, color);
-        for i in 0..8 {
-            let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-            self.draw_line_aa(
-                cx + r * 0.68 * a.cos(),
-                cy + r * 0.68 * a.sin(),
-                cx + r * 0.96 * a.cos(),
-                cy + r * 0.96 * a.sin(),
-                1.8,
-                color,
-            );
-        }
-    }
-
-    fn draw_icon_sparkles(&mut self, cx: f32, cy: f32, r: f32, color: ColorRgba) {
-        self.draw_line_aa(cx, cy - r, cx, cy + r, 1.4, color);
-        self.draw_line_aa(cx - r, cy, cx + r, cy, 1.4, color);
-        let d = r * 0.45;
-        self.draw_line_aa(cx - d, cy - d, cx + d, cy + d, 1.1, color.with_alpha(0.75));
-        self.draw_line_aa(cx - d, cy + d, cx + d, cy - d, 1.1, color.with_alpha(0.75));
-    }
-
-    fn draw_icon_usb(&mut self, cx: f32, cy: f32, r: f32, color: ColorRgba) {
-        self.draw_line_aa(cx - r, cy, cx + r * 0.65, cy, 1.5, color);
-        self.fill_circle(cx - r * 0.9, cy, 1.6, color);
-        self.draw_line_aa(cx + r * 0.5, cy - 2.6, cx + r, cy, 1.5, color);
-        self.draw_line_aa(cx + r * 0.5, cy + 2.6, cx + r, cy, 1.5, color);
-        self.draw_line_aa(cx - r * 0.3, cy, cx + r * 0.15, cy - r * 0.58, 1.2, color);
-        self.fill_circle(cx + r * 0.22, cy - r * 0.58, 1.2, color);
-    }
-
-    fn draw_icon_wifi(&mut self, cx: f32, cy: f32, r: f32, color: ColorRgba) {
-        self.fill_circle(cx, cy + r * 0.55, (r * 0.15).max(1.2), color);
-        for (rad, alpha) in [(r * 0.48, 0.95), (r * 0.88, 0.85)] {
-            let steps = 10;
-            let a0 = -2.35_f32;
-            let a1 = -0.79_f32;
-            for i in 0..steps {
-                let t0 = a0 + (a1 - a0) * (i as f32 / steps as f32);
-                let t1 = a0 + (a1 - a0) * ((i + 1) as f32 / steps as f32);
-                self.draw_line_aa(
-                    cx + rad * t0.cos(),
-                    cy + r * 0.5 + rad * t0.sin(),
-                    cx + rad * t1.cos(),
-                    cy + r * 0.5 + rad * t1.sin(),
-                    1.4,
-                    color.with_alpha(alpha),
-                );
-            }
-        }
-    }
-
-    fn draw_icon_airplay(&mut self, cx: f32, cy: f32, size: f32, stroke: f32, color: ColorRgba) {
-        let w = size;
-        let h = size * 0.72;
-        let rect = Rect::new(cx - w * 0.5, cy - h * 0.56, w, h);
-        self.stroke_rounded_rect(rect, size * 0.12, stroke, color);
-        // Bottom triangle overlapping screen base
-        let tri_h = size * 0.26;
-        let tri_w = size * 0.32;
-        let base_y = rect.y + rect.h + tri_h * 0.48;
-        let apex_y = rect.y + rect.h - tri_h * 0.45;
-        self.draw_line_aa(cx, apex_y, cx - tri_w * 0.5, base_y, stroke, color);
-        self.draw_line_aa(cx, apex_y, cx + tri_w * 0.5, base_y, stroke, color);
-        self.draw_line_aa(
-            cx - tri_w * 0.5,
-            base_y,
-            cx + tri_w * 0.5,
-            base_y,
-            stroke,
-            color,
-        );
-    }
-
-    fn draw_icon_play(&mut self, cx: f32, cy: f32, r: f32, color: ColorRgba) {
-        let s = self.scale;
-        let x0 = (cx - r * 0.45) * s;
-        let x1 = (cx + r * 0.7) * s;
-        let y0 = (cy - r * 0.65) * s;
-        let y1 = (cy + r * 0.65) * s;
-        let yc = cy * s;
-        let min_x = x0.floor() as i32;
-        let max_x = x1.ceil() as i32;
-        let min_y = y0.floor() as i32;
-        let max_y = y1.ceil() as i32;
-        for py in min_y..=max_y {
-            let fy = py as f32 + 0.5;
-            for px in min_x..=max_x {
-                let fx = px as f32 + 0.5;
-                if fx >= x0 && fx <= x1 {
-                    let t = ((fx - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
-                    let half_h = (yc - y0) * (1.0 - t);
-                    if (fy - yc).abs() <= half_h {
-                        self.blend_at(px, py, color);
-                    }
-                }
-            }
-        }
-    }
-
-    fn draw_icon_stop(&mut self, cx: f32, cy: f32, r: f32, color: ColorRgba) {
-        self.fill_rounded_rect(
-            Rect::new(cx - r * 0.55, cy - r * 0.55, r * 1.1, r * 1.1),
-            2.0,
-            color,
-        );
-    }
-
-    fn draw_icon_close(&mut self, cx: f32, cy: f32, r: f32, color: ColorRgba) {
-        self.draw_line_aa(cx - r, cy - r, cx + r, cy + r, 1.5, color);
-        self.draw_line_aa(cx - r, cy + r, cx + r, cy - r, 1.5, color);
-    }
-
-    fn draw_icon_check(&mut self, cx: f32, cy: f32, r: f32, color: ColorRgba) {
-        self.draw_line_aa(
-            cx - r * 0.65,
-            cy + r * 0.05,
-            cx - r * 0.1,
-            cy + r * 0.55,
-            1.8,
-            color,
-        );
-        self.draw_line_aa(
-            cx - r * 0.1,
-            cy + r * 0.55,
-            cx + r * 0.7,
-            cy - r * 0.45,
-            1.8,
-            color,
-        );
-    }
-
-    fn draw_icon_bell(&mut self, cx: f32, cy: f32, r: f32, color: ColorRgba) {
-        self.fill_circle(cx, cy - r * 0.10, r * 0.55, color);
-        self.draw_line_aa(
-            cx - r * 0.72,
-            cy + r * 0.48,
-            cx + r * 0.72,
-            cy + r * 0.48,
-            1.5,
-            color,
-        );
-        self.fill_circle(cx, cy + r * 0.72, r * 0.22, color);
-    }
-}
-
-// ============================================================================
-// Launcher Application State & Rendering
+// Launcher Application State & Liquid Glass Rendering
 // ============================================================================
 
 struct LauncherApp {
@@ -1347,6 +373,7 @@ struct LauncherApp {
     renderer: Option<MetalRenderer>,
     window: Option<Window>,
     fonts: FontRenderer,
+    backdrop: BackdropCache,
     proxy: EventLoopProxy<LauncherEvent>,
     settings: LauncherSettings,
     devices: Vec<LauncherDevice>,
@@ -1382,6 +409,12 @@ struct LauncherApp {
     hidden_in_tray: bool,
     shown_tray_hint: bool,
     hovered_action: Option<HitAction>,
+    pressed_action: Option<HitAction>,
+    press_held: bool,
+    press_amount: f32,
+    thumb_pos: f32,
+    thumb_vel: f32,
+    last_anim_tick: Instant,
     hit_regions: Vec<HitRegion>,
     modifiers: ModifiersState,
     cursor_logical: Option<(f32, f32)>,
@@ -1390,11 +423,13 @@ struct LauncherApp {
 impl LauncherApp {
     fn new(proxy: EventLoopProxy<LauncherEvent>) -> Self {
         let settings = load_launcher_settings();
+        let thumb_pos = mode_index(settings.transport);
         let notification_engine = NotificationEngine::new(settings.notifications.clone()).ok();
         Self {
             renderer: None,
             window: None,
             fonts: FontRenderer::new(),
+            backdrop: BackdropCache::new(),
             proxy,
             settings,
             devices: Vec::new(),
@@ -1430,10 +465,97 @@ impl LauncherApp {
             hidden_in_tray: false,
             shown_tray_hint: false,
             hovered_action: None,
+            pressed_action: None,
+            press_held: false,
+            press_amount: 0.0,
+            thumb_pos,
+            thumb_vel: 0.0,
+            last_anim_tick: Instant::now(),
             hit_regions: Vec::new(),
             modifiers: ModifiersState::default(),
             cursor_logical: None,
         }
+    }
+
+    fn effective_glass_quality(&self, lw: f32, lh: f32) -> GlassQuality {
+        let q = GlassQuality::from_env_or(self.settings.glass_quality);
+        if q == GlassQuality::Full && lw.min(lh) < 480.0 {
+            GlassQuality::Lite
+        } else {
+            q
+        }
+    }
+
+    fn glass_state(
+        &self,
+        action: Option<&HitAction>,
+        quality: GlassQuality,
+        shadow: bool,
+    ) -> GlassState {
+        let hover = action.is_some() && self.hovered_action.as_ref() == action;
+        let press = if action.is_some() && self.pressed_action.as_ref() == action {
+            self.press_amount
+        } else {
+            0.0
+        };
+        GlassState {
+            press,
+            hover,
+            touch_logical: self.cursor_logical,
+            quality,
+            shadow,
+            high_contrast: false,
+        }
+    }
+
+    fn is_animating(&self) -> bool {
+        let target = mode_index(self.settings.transport);
+        let thumb_moving = (self.thumb_pos - target).abs() > 0.005 || self.thumb_vel.abs() > 0.02;
+        let press_moving = if self.press_held {
+            self.press_amount < 0.99
+        } else {
+            self.press_amount > 0.005
+        };
+        thumb_moving || press_moving
+    }
+
+    fn step_animations(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_anim_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
+        self.last_anim_tick = now;
+
+        let mut changed = false;
+        let target = mode_index(self.settings.transport);
+        if (self.thumb_pos - target).abs() > 0.005 || self.thumb_vel.abs() > 0.02 {
+            let accel = 220.0 * (target - self.thumb_pos) - 24.0 * self.thumb_vel;
+            self.thumb_vel += accel * dt;
+            self.thumb_pos += self.thumb_vel * dt;
+            if (self.thumb_pos - target).abs() <= 0.005 && self.thumb_vel.abs() <= 0.02 {
+                self.thumb_pos = target;
+                self.thumb_vel = 0.0;
+            }
+            changed = true;
+        } else if (self.thumb_pos - target).abs() > 0.0 {
+            self.thumb_pos = target;
+            self.thumb_vel = 0.0;
+        }
+
+        if self.press_held {
+            if self.press_amount < 1.0 {
+                self.press_amount = (self.press_amount + dt / 0.09).min(1.0);
+                changed = true;
+            }
+        } else if self.press_amount > 0.0 {
+            self.press_amount = (self.press_amount - dt / 0.14).max(0.0);
+            changed = true;
+            if self.press_amount == 0.0 {
+                self.pressed_action = None;
+            }
+        }
+        changed
     }
 
     fn tray_menu_state(&self) -> TrayMenuState {
@@ -1814,12 +936,26 @@ impl LauncherApp {
         };
 
         let mut cmd = tokio::process::Command::new(exe);
+        let glass_str = match GlassQuality::from_env_or(self.settings.glass_quality) {
+            GlassQuality::Full => "full",
+            GlassQuality::Lite => "lite",
+            GlassQuality::Off => "off",
+        };
         cmd.arg("mirror")
             .env("IPHONE_MIRROR_SESSION_WORKER", "1")
             .env(
                 "IPHONE_MIRROR_AUTO_ROTATE",
                 if self.settings.auto_rotate { "1" } else { "0" },
             )
+            .env(
+                "IPHONE_MIRROR_SHOW_TOOLBAR",
+                if self.settings.show_mirror_toolbar {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .env("IPHONE_MIRROR_GLASS", glass_str)
             .env("IPHONE_MIRROR_STREAM_BITRATE", bitrate_str)
             .env("IPHONE_MIRROR_AIRPLAY_RESOLUTION", airplay_res_str)
             .env("IPHONE_MIRROR_AIRPLAY_FPS", airplay_fps_str)
@@ -2069,6 +1205,14 @@ impl LauncherApp {
                     !self.settings.notifications.keep_in_menu_bar;
                 self.sync_notification_settings();
             }
+            HitAction::ToggleShowMirrorToolbar => {
+                self.settings.show_mirror_toolbar = !self.settings.show_mirror_toolbar;
+                save_launcher_settings(&self.settings);
+            }
+            HitAction::CycleGlassQuality => {
+                self.settings.glass_quality = self.settings.glass_quality.cycle();
+                save_launcher_settings(&self.settings);
+            }
             HitAction::SettingsCheckUpdates => {
                 self.trigger_update_check(false);
             }
@@ -2120,33 +1264,54 @@ impl LauncherApp {
         let lw = (phys.width as f32 / scale).max(320.0);
         let lh = (phys.height as f32 / scale).max(240.0);
 
+        self.backdrop
+            .ensure(phys.width as usize, phys.height as usize, scale);
+        let blur = self.backdrop.blur.clone();
+        let quality = self.effective_glass_quality(lw, lh);
+
         let mut canvas = Canvas::new(phys.width as usize, phys.height as usize, scale);
-        canvas.clear_ambient_backdrop();
+        canvas.from_backdrop(&self.backdrop);
         self.hit_regions.clear();
 
-        let sidebar_rect = Rect::new(
-            OUTER_PAD,
-            TOP_PAD,
-            SIDEBAR_WIDTH,
-            (lh - TOP_PAD - OUTER_PAD).max(200.0),
-        );
-        let stage_x = sidebar_rect.x + sidebar_rect.w + PANEL_GAP;
-        let stage_rect = Rect::new(
-            stage_x,
-            TOP_PAD,
-            (lw - stage_x - OUTER_PAD).max(260.0),
-            sidebar_rect.h,
-        );
-
-        self.draw_sidebar(&mut canvas, sidebar_rect);
-        if self.show_notifications_panel {
-            self.draw_notifications_stage(&mut canvas, stage_rect);
+        if lw < 760.0 {
+            let bar_rect = Rect::new(OUTER_PAD, TOP_PAD, (lw - OUTER_PAD * 2.0).max(280.0), 114.0);
+            let stage_y = bar_rect.y + bar_rect.h + PANEL_GAP;
+            let stage_rect = Rect::new(
+                OUTER_PAD,
+                stage_y,
+                bar_rect.w,
+                (lh - stage_y - OUTER_PAD).max(220.0),
+            );
+            self.draw_compact_topbar(&mut canvas, bar_rect, quality, &blur);
+            if self.show_notifications_panel {
+                self.draw_notifications_stage(&mut canvas, stage_rect, quality, &blur);
+            } else {
+                self.draw_stage(&mut canvas, stage_rect, quality, &blur);
+            }
         } else {
-            self.draw_stage(&mut canvas, stage_rect);
+            let sidebar_rect = Rect::new(
+                OUTER_PAD,
+                TOP_PAD,
+                SIDEBAR_WIDTH,
+                (lh - TOP_PAD - OUTER_PAD).max(200.0),
+            );
+            let stage_x = sidebar_rect.x + sidebar_rect.w + PANEL_GAP;
+            let stage_rect = Rect::new(
+                stage_x,
+                TOP_PAD,
+                (lw - stage_x - OUTER_PAD).max(260.0),
+                sidebar_rect.h,
+            );
+            self.draw_sidebar(&mut canvas, sidebar_rect, quality, &blur);
+            if self.show_notifications_panel {
+                self.draw_notifications_stage(&mut canvas, stage_rect, quality, &blur);
+            } else {
+                self.draw_stage(&mut canvas, stage_rect, quality, &blur);
+            }
         }
 
         if self.show_settings {
-            self.draw_settings_modal(&mut canvas, lw, lh);
+            self.draw_settings_modal(&mut canvas, lw, lh, quality, &blur);
         }
 
         if let Some(renderer) = &self.renderer {
@@ -2156,15 +1321,26 @@ impl LauncherApp {
         }
     }
 
-    fn draw_sidebar(&mut self, c: &mut Canvas, panel: Rect) {
-        c.draw_glass_surface(panel, 20.0, 0.06);
-        let pad = 18.0;
+    fn draw_compact_topbar(
+        &mut self,
+        c: &mut Canvas,
+        panel: Rect,
+        quality: GlassQuality,
+        blur: &crate::ui::glass::BlurBuffer,
+    ) {
+        c.draw_liquid_glass(
+            panel,
+            22.0,
+            GlassMaterial::Regular,
+            GlassState::with_shadow(quality, false),
+            Some(blur),
+        );
+        let pad = 16.0;
         let ix = panel.x + pad;
         let iw = panel.w - pad * 2.0;
-        let mut y = panel.y + pad;
+        let y = panel.y + 14.0;
 
-        // Header
-        c.draw_icon_iphone(ix + 7.0, y + 12.0, 15.0, 1.4, ColorRgba::white(0.95));
+        c.draw_icon_iphone(ix + 7.0, y + 12.0, 15.0, 1.4, palette::FROST);
         c.draw_text(
             &mut self.fonts,
             "iPhone Mirror",
@@ -2172,89 +1348,111 @@ impl LauncherApp {
             y + 4.0,
             14.0,
             true,
-            ColorRgba::white(0.98),
+            palette::FROST,
         );
 
-        let refresh_rect = Rect::new(ix + iw - 24.0, y, 24.0, 24.0);
-        let settings_rect = Rect::new(ix + iw - 54.0, y, 24.0, 24.0);
-        let bell_rect = Rect::new(ix + iw - 84.0, y, 24.0, 24.0);
+        self.draw_header_icon_buttons(c, ix + iw, y, quality, blur);
 
-        let bell_hover = self.hovered_action == Some(HitAction::ToggleNotificationsPanel);
-        c.fill_circle(
-            bell_rect.x + 12.0,
-            bell_rect.y + 12.0,
-            12.0,
-            if self.show_notifications_panel {
-                ColorRgba::rgba(0.28, 0.62, 1.0, 0.45)
-            } else {
-                ColorRgba::white(if bell_hover { 0.16 } else { 0.08 })
-            },
-        );
+        let sel_rect = Rect::new(ix, y + 38.0, iw, 46.0);
+        self.draw_transport_selector(c, sel_rect, quality, blur);
+    }
+
+    fn draw_header_icon_buttons(
+        &mut self,
+        c: &mut Canvas,
+        right_x: f32,
+        y: f32,
+        quality: GlassQuality,
+        blur: &crate::ui::glass::BlurBuffer,
+    ) {
+        let refresh_rect = Rect::new(right_x - 28.0, y - 2.0, 28.0, 28.0);
+        let settings_rect = Rect::new(right_x - 62.0, y - 2.0, 28.0, 28.0);
+        let bell_rect = Rect::new(right_x - 96.0, y - 2.0, 28.0, 28.0);
+
+        let bell_mat = if self.show_notifications_panel {
+            GlassMaterial::Prominent(palette::TIDE_BLUE)
+        } else {
+            GlassMaterial::Clear
+        };
+        let bell_state =
+            self.glass_state(Some(&HitAction::ToggleNotificationsPanel), quality, false);
+        c.draw_liquid_glass(bell_rect, 14.0, bell_mat, bell_state, Some(blur));
         c.draw_icon_bell(
-            bell_rect.x + 12.0,
-            bell_rect.y + 12.0,
+            bell_rect.x + 14.0,
+            bell_rect.y + 14.0,
             5.5,
-            ColorRgba::white(if self.settings.notifications.enabled {
-                0.90
+            if self.settings.notifications.enabled {
+                palette::FROST
             } else {
-                0.45
-            }),
+                palette::HAZE
+            },
         );
         self.hit_regions.push(HitRegion {
             rect: bell_rect,
             action: HitAction::ToggleNotificationsPanel,
         });
 
-        let settings_hover = self.hovered_action == Some(HitAction::OpenSettings);
-        c.fill_circle(
-            settings_rect.x + 12.0,
-            settings_rect.y + 12.0,
-            12.0,
-            ColorRgba::white(if settings_hover { 0.16 } else { 0.08 }),
+        let settings_state = self.glass_state(Some(&HitAction::OpenSettings), quality, false);
+        c.draw_liquid_glass(
+            settings_rect,
+            14.0,
+            GlassMaterial::Clear,
+            settings_state,
+            Some(blur),
         );
         c.draw_icon_gear(
-            settings_rect.x + 12.0,
-            settings_rect.y + 12.0,
+            settings_rect.x + 14.0,
+            settings_rect.y + 14.0,
             5.5,
-            ColorRgba::white(0.84),
+            palette::FROST,
         );
         self.hit_regions.push(HitRegion {
             rect: settings_rect,
             action: HitAction::OpenSettings,
         });
 
-        let refresh_hover = self.hovered_action == Some(HitAction::Refresh);
-        c.fill_circle(
-            refresh_rect.x + 12.0,
-            refresh_rect.y + 12.0,
-            12.0,
-            if self.is_manual_scanning {
-                ColorRgba::rgba(0.28, 0.62, 1.0, 0.45)
-            } else {
-                ColorRgba::white(if refresh_hover { 0.16 } else { 0.08 })
-            },
-        );
+        let refresh_mat = if self.is_manual_scanning {
+            GlassMaterial::Prominent(palette::TIDE_BLUE)
+        } else {
+            GlassMaterial::Clear
+        };
+        let refresh_state = self.glass_state(Some(&HitAction::Refresh), quality, false);
+        c.draw_liquid_glass(refresh_rect, 14.0, refresh_mat, refresh_state, Some(blur));
         c.draw_icon_refresh(
-            refresh_rect.x + 12.0,
-            refresh_rect.y + 12.0,
+            refresh_rect.x + 14.0,
+            refresh_rect.y + 14.0,
             5.0,
             if self.is_manual_scanning {
-                ColorRgba::rgb(0.65, 0.88, 1.0)
+                palette::TIDE_BLUE
             } else {
-                ColorRgba::white(0.85)
+                palette::FROST
             },
         );
         self.hit_regions.push(HitRegion {
             rect: refresh_rect,
             action: HitAction::Refresh,
         });
+    }
 
-        y += 38.0;
-
-        // 4-Way GlassModeSelector
-        let selector_rect = Rect::new(ix, y, iw, 46.0);
-        c.fill_rounded_rect(selector_rect, 12.0, ColorRgba::black(0.25));
-        c.stroke_rounded_rect(selector_rect, 12.0, 1.0, ColorRgba::white(0.12));
+    fn draw_transport_selector(
+        &mut self,
+        c: &mut Canvas,
+        selector_rect: Rect,
+        quality: GlassQuality,
+        blur: &crate::ui::glass::BlurBuffer,
+    ) {
+        c.fill_rounded_rect(
+            selector_rect,
+            13.0,
+            palette::CONTACT_SHADOW.with_alpha(0.28),
+        );
+        c.stroke_rounded_rect_gradient(
+            selector_rect,
+            13.0,
+            1.0,
+            ColorRgba::white(0.08),
+            ColorRgba::white(0.14),
+        );
 
         let modes = [
             (TransportPreference::Auto, "Auto"),
@@ -2263,25 +1461,50 @@ impl LauncherApp {
             (TransportPreference::Airplay, "AirPlay"),
         ];
         let seg_gap = 4.0;
-        let inner_seg_w = (iw - 8.0 - seg_gap * 3.0) / 4.0;
+        let inner_seg_w = (selector_rect.w - 8.0 - seg_gap * 3.0) / 4.0;
+        let thumb_x = selector_rect.x + 4.0 + self.thumb_pos * (inner_seg_w + seg_gap);
+        let thumb_rect = Rect::new(thumb_x, selector_rect.y + 4.0, inner_seg_w, 38.0);
+
+        let mut hovered_seg = None;
+        for (idx, (mode, _)) in modes.iter().enumerate() {
+            let sx = selector_rect.x + 4.0 + idx as f32 * (inner_seg_w + seg_gap);
+            let seg = Rect::new(sx, selector_rect.y + 4.0, inner_seg_w, 38.0);
+            if *mode != self.settings.transport
+                && self.hovered_action == Some(HitAction::SelectMode(*mode))
+            {
+                hovered_seg = Some(seg);
+            }
+        }
+
+        c.draw_liquid_merge_thumb(
+            thumb_rect,
+            hovered_seg,
+            12.0,
+            10.0,
+            GlassMaterial::Regular,
+            self.glass_state(
+                Some(&HitAction::SelectMode(self.settings.transport)),
+                quality,
+                false,
+            ),
+            Some(blur),
+        );
+
         for (idx, (mode, label)) in modes.iter().enumerate() {
-            let sx = ix + 4.0 + idx as f32 * (inner_seg_w + seg_gap);
-            let seg = Rect::new(sx, y + 4.0, inner_seg_w, 38.0);
+            let sx = selector_rect.x + 4.0 + idx as f32 * (inner_seg_w + seg_gap);
+            let seg = Rect::new(sx, selector_rect.y + 4.0, inner_seg_w, 38.0);
             let is_selected = self.settings.transport == *mode;
             let action = HitAction::SelectMode(*mode);
-            let is_hover = self.hovered_action.as_ref() == Some(&action);
-            if is_selected {
-                c.fill_rounded_rect_gradient(
-                    seg,
-                    9.0,
-                    ColorRgba::white(0.24),
-                    ColorRgba::white(0.10),
-                );
-                c.stroke_rounded_rect(seg, 9.0, 1.0, ColorRgba::white(0.32));
-            } else if is_hover {
-                c.fill_rounded_rect(seg, 9.0, ColorRgba::white(0.08));
-            }
-            let icon_col = ColorRgba::white(if is_selected { 0.98 } else { 0.65 });
+            let icon_col = if is_selected {
+                palette::TIDE_BLUE
+            } else {
+                palette::MIST
+            };
+            let text_col = if is_selected {
+                palette::FROST
+            } else {
+                palette::MIST
+            };
             let icx = seg.x + seg.w * 0.5;
             let icy = seg.y + 12.0;
             match mode {
@@ -2297,25 +1520,58 @@ impl LauncherApp {
                 seg.y + 21.0,
                 10.2,
                 is_selected,
-                icon_col,
+                text_col,
             );
             self.hit_regions.push(HitRegion { rect: seg, action });
         }
+    }
 
+    fn draw_sidebar(
+        &mut self,
+        c: &mut Canvas,
+        panel: Rect,
+        quality: GlassQuality,
+        blur: &crate::ui::glass::BlurBuffer,
+    ) {
+        c.draw_liquid_glass(
+            panel,
+            22.0,
+            GlassMaterial::Regular,
+            GlassState::with_shadow(quality, false),
+            Some(blur),
+        );
+        let pad = 16.0;
+        let ix = panel.x + pad;
+        let iw = panel.w - pad * 2.0;
+        let mut y = panel.y + pad;
+
+        c.draw_icon_iphone(ix + 7.0, y + 12.0, 15.0, 1.4, palette::FROST);
+        c.draw_text(
+            &mut self.fonts,
+            "iPhone Mirror",
+            ix + 21.0,
+            y + 4.0,
+            14.0,
+            true,
+            palette::FROST,
+        );
+        self.draw_header_icon_buttons(c, ix + iw, y, quality, blur);
+
+        y += 38.0;
+        self.draw_transport_selector(c, Rect::new(ix, y, iw, 46.0), quality, blur);
         y += 60.0;
 
         let selected = self.selected_device();
         if self.settings.transport == TransportPreference::Airplay {
             let card = Rect::new(ix, y, iw, 54.0);
-            c.fill_rounded_rect(card, 11.0, ColorRgba::white(0.07));
-            c.stroke_rounded_rect(card, 11.0, 1.0, ColorRgba::white(0.16));
-            c.draw_icon_airplay(
-                card.x + 19.0,
-                card.y + 27.0,
+            c.draw_liquid_glass(
+                card,
                 14.0,
-                1.4,
-                ColorRgba::rgb(0.55, 0.85, 1.0),
+                GlassMaterial::Clear,
+                GlassState::nested(quality, false, 0.0),
+                Some(blur),
             );
+            c.draw_icon_airplay(card.x + 19.0, card.y + 27.0, 14.0, 1.4, palette::TIDE_BLUE);
             c.draw_text(
                 &mut self.fonts,
                 "AirPlay Receiver Mode",
@@ -2323,7 +1579,7 @@ impl LauncherApp {
                 card.y + 10.0,
                 11.8,
                 true,
-                ColorRgba::white(0.96),
+                palette::FROST,
             );
             let sub = if let Some(dev) = &selected {
                 format!("Hybrid HID ready via {}", dev.display_name())
@@ -2338,7 +1594,7 @@ impl LauncherApp {
                 card.y + 28.0,
                 10.3,
                 false,
-                ColorRgba::white(0.62),
+                palette::MIST,
             );
             y += 66.0;
         }
@@ -2366,14 +1622,14 @@ impl LauncherApp {
         if filtered.is_empty() {
             let icon_cy = y + 20.0;
             if self.settings.transport == TransportPreference::Airplay {
-                c.draw_icon_wifi(ix + 12.0, icon_cy, 10.0, ColorRgba::white(0.65));
+                c.draw_icon_wifi(ix + 12.0, icon_cy, 10.0, palette::MIST);
             } else {
-                c.draw_icon_iphone(ix + 10.0, icon_cy, 20.0, 1.3, ColorRgba::white(0.65));
+                c.draw_icon_iphone(ix + 10.0, icon_cy, 20.0, 1.3, palette::MIST);
             }
             let title = if self.settings.transport == TransportPreference::Airplay {
                 "No wired/paired iPhone"
             } else {
-                "No iPhone found"
+                "No device found"
             };
             c.draw_text(
                 &mut self.fonts,
@@ -2382,7 +1638,7 @@ impl LauncherApp {
                 y + 36.0,
                 12.8,
                 true,
-                ColorRgba::white(0.95),
+                palette::FROST,
             );
             let hint = match self.settings.transport {
                 TransportPreference::Airplay => {
@@ -2391,7 +1647,7 @@ impl LauncherApp {
                 TransportPreference::Wifi => {
                     "Connect once via cable and tap Pair Wi-Fi to mirror wirelessly."
                 }
-                _ => "Connect by USB, or pair once by cable for Wi-Fi mirroring.",
+                _ => "Connect via USB, or pair once for Wi-Fi mirroring.",
             };
             let lines = self.fonts.wrap_lines(hint, 11.2, false, iw);
             for (li, line) in lines.iter().enumerate() {
@@ -2402,7 +1658,7 @@ impl LauncherApp {
                     y + 56.0 + li as f32 * 15.0,
                     11.2,
                     false,
-                    ColorRgba::white(0.62),
+                    palette::MIST,
                 );
             }
         } else {
@@ -2414,73 +1670,108 @@ impl LauncherApp {
             self.device_scroll = self.device_scroll.clamp(0.0, max_scroll);
 
             let mut ry = y - self.device_scroll;
-            for dev in &filtered {
+            for (idx, dev) in filtered.iter().enumerate() {
                 if ry + row_h >= y - 2.0 && ry <= list_bottom {
                     let row_rect = Rect::new(ix, ry, iw, row_h);
                     let is_sel = selected.as_ref().is_some_and(|s| s.id() == dev.id());
                     let action = HitAction::SelectDevice(dev.id());
                     let is_hover = self.hovered_action.as_ref() == Some(&action);
                     if is_sel {
-                        c.fill_rounded_rect_gradient(
+                        c.draw_liquid_glass(
                             row_rect,
-                            12.0,
-                            ColorRgba::rgba(0.25, 0.55, 1.0, 0.85),
-                            ColorRgba::rgba(0.18, 0.42, 0.92, 0.75),
+                            14.0,
+                            GlassMaterial::Regular,
+                            self.glass_state(Some(&action), quality, false),
+                            Some(blur),
                         );
-                        c.stroke_rounded_rect(row_rect, 12.0, 1.0, ColorRgba::white(0.35));
                     } else {
-                        c.fill_rounded_rect_gradient(
-                            row_rect,
-                            12.0,
-                            ColorRgba::white(if is_hover { 0.11 } else { 0.06 }),
-                            ColorRgba::white(if is_hover { 0.05 } else { 0.02 }),
-                        );
-                        c.stroke_rounded_rect(row_rect, 12.0, 1.0, ColorRgba::white(0.10));
+                        if is_hover {
+                            c.fill_rounded_rect(row_rect, 12.0, ColorRgba::white(0.05));
+                        }
+                        if idx > 0 {
+                            c.draw_line_aa(
+                                row_rect.x + 8.0,
+                                row_rect.y - 3.0,
+                                row_rect.x + row_rect.w - 8.0,
+                                row_rect.y - 3.0,
+                                1.0,
+                                ColorRgba::white(0.06),
+                            );
+                        }
                     }
+
                     c.fill_circle(
-                        row_rect.x + 28.0,
+                        row_rect.x + 26.0,
                         row_rect.y + 27.0,
-                        16.0,
-                        ColorRgba::white(if is_sel { 0.22 } else { 0.08 }),
+                        15.0,
+                        ColorRgba::white(if is_sel { 0.14 } else { 0.06 }),
                     );
                     let badge_col = if is_sel {
-                        ColorRgba::white(0.98)
+                        palette::TIDE_BLUE
                     } else {
-                        ColorRgba::rgb(0.45, 0.80, 1.0)
+                        palette::MIST
                     };
                     if dev.is_usb() {
-                        c.draw_icon_usb(row_rect.x + 28.0, row_rect.y + 27.0, 7.0, badge_col);
+                        c.draw_icon_usb(row_rect.x + 26.0, row_rect.y + 27.0, 6.8, badge_col);
                     } else {
-                        c.draw_icon_wifi(row_rect.x + 28.0, row_rect.y + 27.0, 7.0, badge_col);
+                        c.draw_icon_wifi(row_rect.x + 26.0, row_rect.y + 27.0, 6.8, badge_col);
                     }
 
                     let title =
                         self.fonts
-                            .truncate_to_width(&dev.display_name(), 12.5, true, iw - 74.0);
+                            .truncate_to_width(&dev.display_name(), 12.4, true, iw - 118.0);
                     c.draw_text(
                         &mut self.fonts,
                         &title,
-                        row_rect.x + 54.0,
+                        row_rect.x + 50.0,
                         row_rect.y + 11.0,
-                        12.5,
+                        12.4,
                         true,
-                        ColorRgba::white(0.98),
+                        palette::FROST,
                     );
                     c.draw_text(
                         &mut self.fonts,
                         dev.connection_label(),
-                        row_rect.x + 54.0,
+                        row_rect.x + 50.0,
                         row_rect.y + 29.0,
                         10.8,
                         false,
-                        ColorRgba::white(if is_sel { 0.84 } else { 0.56 }),
+                        palette::MIST,
                     );
-                    let dot_col = if is_sel {
-                        ColorRgba::white(0.96)
-                    } else {
-                        ColorRgba::rgb(0.24, 0.85, 0.45)
-                    };
-                    c.fill_circle(row_rect.x + iw - 15.0, row_rect.y + 27.0, 3.5, dot_col);
+
+                    // Codec badge pill (Mono Caption on Clear capsule)
+                    let codec_lbl = if dev.is_android() { "H.264" } else { "HEVC" };
+                    let badge_w = self
+                        .fonts
+                        .measure_text_kind(codec_lbl, 9.5, FontFaceKind::Mono)
+                        + 10.0;
+                    let badge_rect = Rect::new(
+                        row_rect.x + iw - 22.0 - badge_w,
+                        row_rect.y + 19.0,
+                        badge_w,
+                        16.0,
+                    );
+                    c.fill_rounded_rect(badge_rect, 8.0, ColorRgba::white(0.08));
+                    c.draw_text_kind(
+                        &mut self.fonts,
+                        codec_lbl,
+                        badge_rect.x + 5.0,
+                        badge_rect.y + 3.0,
+                        9.5,
+                        FontFaceKind::Mono,
+                        palette::MIST,
+                    );
+
+                    c.fill_circle(
+                        row_rect.x + iw - 12.0,
+                        row_rect.y + 27.0,
+                        3.0,
+                        if is_sel {
+                            palette::LIVE_MINT
+                        } else {
+                            palette::HAZE
+                        },
+                    );
                     self.hit_regions.push(HitRegion {
                         rect: row_rect,
                         action,
@@ -2490,7 +1781,6 @@ impl LauncherApp {
             }
         }
 
-        // Discovered on Wi-Fi (Avahi)
         if nearby_h > 0.0 {
             let mut ny = panel.y + panel.h - pad - footer_h - nearby_h;
             c.draw_text(
@@ -2500,11 +1790,11 @@ impl LauncherApp {
                 ny,
                 10.8,
                 true,
-                ColorRgba::white(0.55),
+                palette::MIST,
             );
             ny += 18.0;
             for nearby in unique_nearby.iter().take(3) {
-                c.draw_icon_wifi(ix + 7.0, ny + 10.0, 5.5, ColorRgba::rgb(0.45, 0.80, 1.0));
+                c.draw_icon_wifi(ix + 7.0, ny + 10.0, 5.5, palette::TIDE_BLUE);
                 let name =
                     self.fonts
                         .truncate_to_width(&nearby.display_name(), 11.0, true, iw - 24.0);
@@ -2515,7 +1805,7 @@ impl LauncherApp {
                     ny + 1.0,
                     11.0,
                     true,
-                    ColorRgba::white(0.92),
+                    palette::FROST,
                 );
                 c.draw_text(
                     &mut self.fonts,
@@ -2524,20 +1814,19 @@ impl LauncherApp {
                     ny + 15.0,
                     9.4,
                     false,
-                    ColorRgba::white(0.48),
+                    palette::HAZE,
                 );
                 ny += 30.0;
             }
         }
 
-        // Footer
         let fy = panel.y + panel.h - pad - 28.0;
         let status_dot = if self.is_manual_scanning {
-            ColorRgba::rgb(0.32, 0.72, 1.0)
+            palette::TIDE_BLUE
         } else if self.error.is_none() {
-            ColorRgba::rgb(0.24, 0.85, 0.45)
+            palette::LIVE_MINT
         } else {
-            ColorRgba::rgb(1.0, 0.62, 0.22)
+            palette::SIGNAL_AMBER
         };
         c.fill_circle(ix + 4.0, fy + 6.0, 3.0, status_dot);
         let status_txt = if self.is_manual_scanning {
@@ -2554,17 +1843,17 @@ impl LauncherApp {
             fy - 1.0,
             10.5,
             false,
-            ColorRgba::white(0.65),
+            palette::MIST,
         );
         let ver_label = Self::app_version_label();
-        c.draw_text(
+        c.draw_text_kind(
             &mut self.fonts,
             &ver_label,
             ix,
             fy + 14.0,
             10.2,
-            false,
-            ColorRgba::white(0.42),
+            FontFaceKind::Mono,
+            palette::HAZE,
         );
 
         let upd_label = if self.is_installing_update {
@@ -2575,38 +1864,42 @@ impl LauncherApp {
                 .map(|u| format!("v{}", u.version))
         };
         let pill_w = if let Some(lbl) = &upd_label {
-            self.fonts.measure_text(lbl, 10.0, true) + 26.0
+            self.fonts.measure_text_kind(lbl, 10.0, FontFaceKind::Mono) + 26.0
         } else {
             28.0
         };
         let upd_rect = Rect::new(ix + iw - pill_w, fy + 2.0, pill_w, 24.0);
-        let upd_hover = self.hovered_action == Some(HitAction::CheckOrOpenUpdate);
-        let upd_bg = if self.available_update.is_some() {
-            ColorRgba::rgba(0.22, 0.56, 1.0, if upd_hover { 0.82 } else { 0.65 })
+        let upd_mat = if self.available_update.is_some() {
+            GlassMaterial::Prominent(palette::TIDE_BLUE)
         } else {
-            ColorRgba::white(if upd_hover { 0.16 } else { 0.08 })
+            GlassMaterial::Clear
         };
-        c.fill_rounded_rect(upd_rect, 12.0, upd_bg);
-        c.stroke_rounded_rect(upd_rect, 12.0, 1.0, ColorRgba::white(0.18));
+        c.draw_liquid_glass(
+            upd_rect,
+            12.0,
+            upd_mat,
+            self.glass_state(Some(&HitAction::CheckOrOpenUpdate), quality, false),
+            Some(blur),
+        );
         c.draw_icon_refresh(
             upd_rect.x + 14.0,
             upd_rect.y + 12.0,
             4.5,
-            ColorRgba::white(if self.is_checking_updates || self.is_installing_update {
-                0.45
+            if self.is_checking_updates || self.is_installing_update {
+                palette::HAZE
             } else {
-                0.85
-            }),
+                palette::FROST
+            },
         );
         if let Some(lbl) = &upd_label {
-            c.draw_text(
+            c.draw_text_kind(
                 &mut self.fonts,
                 lbl,
                 upd_rect.x + 22.0,
-                upd_rect.y + 5.0,
+                upd_rect.y + 5.5,
                 10.0,
-                true,
-                ColorRgba::white(0.98),
+                FontFaceKind::Mono,
+                palette::FROST,
             );
         }
         if !self.is_installing_update {
@@ -2617,8 +1910,20 @@ impl LauncherApp {
         }
     }
 
-    fn draw_stage(&mut self, c: &mut Canvas, panel: Rect) {
-        c.draw_glass_surface(panel, 22.0, 0.05);
+    fn draw_stage(
+        &mut self,
+        c: &mut Canvas,
+        panel: Rect,
+        quality: GlassQuality,
+        blur: &crate::ui::glass::BlurBuffer,
+    ) {
+        c.draw_liquid_glass(
+            panel,
+            22.0,
+            GlassMaterial::Regular,
+            GlassState::with_shadow(quality, false),
+            Some(blur),
+        );
         let pad = 32.0;
         let cx = panel.x + panel.w * 0.5;
         let iw = panel.w - pad * 2.0;
@@ -2627,14 +1932,14 @@ impl LauncherApp {
         if let Some(update) = self.available_update.clone() {
             if !self.update_dismissed {
                 let banner = Rect::new(panel.x + pad, panel.y + 22.0, iw, 36.0);
-                c.fill_rounded_rect(banner, 12.0, ColorRgba::white(0.08));
-                c.stroke_rounded_rect(banner, 12.0, 1.0, ColorRgba::white(0.20));
-                c.draw_icon_sparkles(
-                    banner.x + 18.0,
-                    banner.y + 18.0,
-                    5.0,
-                    ColorRgba::rgb(0.48, 0.80, 1.0),
+                c.draw_liquid_glass(
+                    banner,
+                    14.0,
+                    GlassMaterial::Clear,
+                    GlassState::nested(quality, false, 0.0),
+                    Some(blur),
                 );
+                c.draw_icon_sparkles(banner.x + 18.0, banner.y + 18.0, 5.0, palette::TIDE_BLUE);
                 let msg = if self.is_installing_update {
                     self.update_status_message
                         .clone()
@@ -2666,18 +1971,13 @@ impl LauncherApp {
                     banner.y + 10.0,
                     12.0,
                     true,
-                    ColorRgba::white(0.96),
+                    palette::FROST,
                 );
 
                 if !self.is_installing_update {
                     let close_rect =
                         Rect::new(banner.x + banner.w - 28.0, banner.y + 6.0, 22.0, 24.0);
-                    c.draw_icon_close(
-                        close_rect.x + 11.0,
-                        close_rect.y + 12.0,
-                        4.0,
-                        ColorRgba::white(0.65),
-                    );
+                    c.draw_icon_close(close_rect.x + 11.0, close_rect.y + 12.0, 4.0, palette::MIST);
                     self.hit_regions.push(HitRegion {
                         rect: close_rect,
                         action: HitAction::DismissUpdate,
@@ -2686,7 +1986,7 @@ impl LauncherApp {
 
                 if self.is_installing_update {
                     let badge = Rect::new(banner.x + banner.w - 102.0, banner.y + 6.0, 90.0, 24.0);
-                    c.fill_rounded_rect(badge, 12.0, ColorRgba::rgba(0.25, 0.56, 1.0, 0.45));
+                    c.fill_rounded_rect(badge, 12.0, palette::TIDE_BLUE.with_alpha(0.40));
                     c.draw_text_centered(
                         &mut self.fonts,
                         "Updating…",
@@ -2694,7 +1994,7 @@ impl LauncherApp {
                         badge.y + 5.0,
                         11.2,
                         true,
-                        ColorRgba::white(0.92),
+                        palette::FROST,
                     );
                 } else if self.update_failed_open_fallback {
                     let open_rect =
@@ -2703,8 +2003,9 @@ impl LauncherApp {
                     c.fill_rounded_rect(
                         open_rect,
                         12.0,
-                        ColorRgba::white(if open_hover { 0.22 } else { 0.12 }),
+                        palette::FROST.with_alpha(if open_hover { 0.20 } else { 0.12 }),
                     );
+                    c.draw_directional_rim_only(open_rect, 12.0, 8.0, 2.0, 0.45, 0.0);
                     c.draw_text_centered(
                         &mut self.fonts,
                         "Open Page",
@@ -2712,7 +2013,7 @@ impl LauncherApp {
                         open_rect.y + 5.0,
                         11.0,
                         true,
-                        ColorRgba::white(0.95),
+                        palette::FROST,
                     );
                     self.hit_regions.push(HitRegion {
                         rect: open_rect,
@@ -2725,8 +2026,9 @@ impl LauncherApp {
                     c.fill_rounded_rect(
                         retry_rect,
                         12.0,
-                        ColorRgba::rgba(0.25, 0.56, 1.0, if retry_hover { 1.0 } else { 0.85 }),
+                        palette::TIDE_BLUE.with_alpha(if retry_hover { 0.92 } else { 0.78 }),
                     );
+                    c.draw_directional_rim_only(retry_rect, 12.0, 8.0, 2.0, 0.65, 0.0);
                     c.draw_text_centered(
                         &mut self.fonts,
                         "Retry",
@@ -2734,7 +2036,7 @@ impl LauncherApp {
                         retry_rect.y + 5.0,
                         11.0,
                         true,
-                        ColorRgba::white(0.98),
+                        palette::FROST,
                     );
                     self.hit_regions.push(HitRegion {
                         rect: retry_rect,
@@ -2747,8 +2049,9 @@ impl LauncherApp {
                     c.fill_rounded_rect(
                         dl_rect,
                         12.0,
-                        ColorRgba::rgba(0.25, 0.56, 1.0, if dl_hover { 1.0 } else { 0.85 }),
+                        palette::TIDE_BLUE.with_alpha(if dl_hover { 0.92 } else { 0.78 }),
                     );
+                    c.draw_directional_rim_only(dl_rect, 12.0, 8.0, 2.0, 0.65, 0.0);
                     c.draw_text_centered(
                         &mut self.fonts,
                         "Update",
@@ -2756,7 +2059,7 @@ impl LauncherApp {
                         dl_rect.y + 5.0,
                         11.2,
                         true,
-                        ColorRgba::white(0.98),
+                        palette::FROST,
                     );
                     self.hit_regions.push(HitRegion {
                         rect: dl_rect,
@@ -2770,8 +2073,8 @@ impl LauncherApp {
         let stage_cy = panel.y + panel.h * 0.43;
 
         if self.settings.transport == TransportPreference::Airplay {
-            c.draw_radial_glow(cx, stage_cy - 76.0, 8.0, 68.0, ColorRgba::white(0.11));
-            c.draw_icon_airplay(cx, stage_cy - 74.0, 60.0, 2.5, ColorRgba::white(0.96));
+            c.draw_radial_glow(cx, stage_cy - 76.0, 8.0, 74.0, palette::TIDE_ORB);
+            c.draw_icon_airplay(cx, stage_cy - 74.0, 60.0, 2.5, palette::FROST);
             c.draw_text_centered(
                 &mut self.fonts,
                 "AirPlay H.264 Receiver",
@@ -2779,7 +2082,7 @@ impl LauncherApp {
                 stage_cy - 18.0,
                 24.0,
                 true,
-                ColorRgba::white(0.98),
+                palette::FROST,
             );
             let desc = "Open Control Center -> Screen Mirroring on your iPhone and select \"iPhone Mirror\".";
             let lines = self.fonts.wrap_lines(desc, 12.8, false, iw.min(390.0));
@@ -2791,7 +2094,7 @@ impl LauncherApp {
                     stage_cy + 18.0 + i as f32 * 18.0,
                     12.8,
                     false,
-                    ColorRgba::white(0.75),
+                    palette::MIST,
                 );
             }
 
@@ -2805,8 +2108,13 @@ impl LauncherApp {
             };
             let pill_w = (self.fonts.measure_text(&pill_text, 11.2, true) + 32.0).min(iw);
             let pill_rect = Rect::new(cx - pill_w * 0.5, stage_cy + 64.0, pill_w, 28.0);
-            c.fill_rounded_rect(pill_rect, 14.0, ColorRgba::white(0.09));
-            c.stroke_rounded_rect(pill_rect, 14.0, 1.0, ColorRgba::white(0.22));
+            c.draw_liquid_glass(
+                pill_rect,
+                14.0,
+                GlassMaterial::Clear,
+                GlassState::nested(quality, false, 0.0),
+                Some(blur),
+            );
             let truncated = self
                 .fonts
                 .truncate_to_width(&pill_text, 11.2, true, pill_w - 20.0);
@@ -2817,7 +2125,7 @@ impl LauncherApp {
                 pill_rect.y + 7.0,
                 11.2,
                 true,
-                ColorRgba::white(0.86),
+                palette::FROST,
             );
 
             let btn_title = if self.backend_running {
@@ -2825,17 +2133,14 @@ impl LauncherApp {
             } else {
                 "Start AirPlay Receiver"
             };
-            self.draw_primary_button(c, cx, stage_cy + 114.0, btn_title);
+            self.draw_primary_button(c, cx, stage_cy + 114.0, btn_title, quality, blur);
         } else if let Some(dev) = selected {
-            c.draw_radial_glow(cx, stage_cy - 76.0, 8.0, 72.0, ColorRgba::white(0.11));
-            c.draw_icon_iphone(cx, stage_cy - 76.0, 74.0, 2.3, ColorRgba::white(0.96));
+            c.draw_radial_glow(cx, stage_cy - 76.0, 8.0, 78.0, palette::TIDE_ORB);
+            let phone_frame = Rect::new(cx - 24.0, stage_cy - 115.0, 48.0, 78.0);
+            c.draw_directional_rim_only(phone_frame, 12.0, 10.0, 3.0, 0.85, 0.0);
+            c.draw_icon_iphone(cx, stage_cy - 76.0, 74.0, 2.2, palette::FROST);
             if dev.is_network() {
-                c.draw_icon_wifi(
-                    cx + 34.0,
-                    stage_cy - 102.0,
-                    9.0,
-                    ColorRgba::rgb(0.45, 0.80, 1.0),
-                );
+                c.draw_icon_wifi(cx + 36.0, stage_cy - 104.0, 9.0, palette::TIDE_BLUE);
             }
             c.draw_text_centered(
                 &mut self.fonts,
@@ -2844,23 +2149,42 @@ impl LauncherApp {
                 stage_cy - 14.0,
                 24.5,
                 true,
-                ColorRgba::white(0.98),
+                palette::FROST,
             );
             let codec_label = if dev.is_android() { "H.264" } else { "HEVC" };
-            let sub = format!(
-                "{} · {} {codec_label}",
-                dev.display_name(),
-                dev.connection_label()
-            );
-            let sub_trunc = self.fonts.truncate_to_width(&sub, 12.8, false, iw);
-            c.draw_text_centered(
+            let dev_sub = format!("{} · {}", dev.display_name(), dev.connection_label());
+            let sub_max = (iw - 58.0).max(120.0);
+            let sub_trunc = self.fonts.truncate_to_width(&dev_sub, 12.8, false, sub_max);
+            let sub_w = self.fonts.measure_text(&sub_trunc, 12.8, false);
+            let codec_w = self
+                .fonts
+                .measure_text_kind(codec_label, 10.2, FontFaceKind::Mono)
+                + 14.0;
+            let row_w = sub_w + 8.0 + codec_w;
+            let row_x = cx - row_w * 0.5;
+            c.draw_text(
                 &mut self.fonts,
                 &sub_trunc,
-                cx,
+                row_x,
                 stage_cy + 20.0,
                 12.8,
                 false,
-                ColorRgba::white(0.72),
+                palette::MIST,
+            );
+            let badge_rect = Rect::new(row_x + sub_w + 8.0, stage_cy + 18.5, codec_w, 18.0);
+            c.fill_rounded_rect(badge_rect, 9.0, palette::TIDE_BLUE.with_alpha(0.16));
+            c.draw_directional_rim_only(badge_rect, 9.0, 6.0, 1.8, 0.45, 0.0);
+            let badge_tw = self
+                .fonts
+                .measure_text_kind(codec_label, 10.2, FontFaceKind::Mono);
+            c.draw_text_kind(
+                &mut self.fonts,
+                codec_label,
+                badge_rect.x + (badge_rect.w - badge_tw) * 0.5,
+                badge_rect.y + 3.5,
+                10.2,
+                FontFaceKind::Mono,
+                palette::TIDE_BLUE,
             );
 
             let btn_title = if self.backend_running {
@@ -2868,7 +2192,7 @@ impl LauncherApp {
             } else {
                 "Start Mirroring"
             };
-            self.draw_primary_button(c, cx, stage_cy + 62.0, btn_title);
+            self.draw_primary_button(c, cx, stage_cy + 62.0, btn_title, quality, blur);
 
             let has_usb = self.devices.iter().any(|d| d.is_usb());
             if !self.backend_running
@@ -2880,14 +2204,9 @@ impl LauncherApp {
                     "Pair Wi-Fi via USB"
                 };
                 let pw = self.fonts.measure_text(pair_label, 11.5, true) + 28.0;
-                let pair_rect = Rect::new(cx - pw * 0.5, stage_cy + 114.0, pw, 28.0);
-                let hover = self.hovered_action == Some(HitAction::PairWifi);
-                c.fill_rounded_rect(
-                    pair_rect,
-                    14.0,
-                    ColorRgba::white(if hover && has_usb { 0.14 } else { 0.08 }),
-                );
-                c.stroke_rounded_rect(pair_rect, 14.0, 1.0, ColorRgba::white(0.20));
+                let pair_rect = Rect::new(cx - pw * 0.5, stage_cy + 118.0, pw, 28.0);
+                let state = self.glass_state(Some(&HitAction::PairWifi), quality, false);
+                c.draw_liquid_glass(pair_rect, 14.0, GlassMaterial::Clear, state, Some(blur));
                 c.draw_text_centered(
                     &mut self.fonts,
                     pair_label,
@@ -2895,7 +2214,11 @@ impl LauncherApp {
                     pair_rect.y + 7.0,
                     11.5,
                     true,
-                    ColorRgba::white(if has_usb { 0.86 } else { 0.45 }),
+                    if has_usb {
+                        palette::FROST
+                    } else {
+                        palette::HAZE
+                    },
                 );
                 if has_usb && !self.pairing_in_progress {
                     self.hit_regions.push(HitRegion {
@@ -2905,20 +2228,14 @@ impl LauncherApp {
                 }
             }
         } else {
-            c.draw_icon_iphone(
-                cx - 10.0,
-                stage_cy - 68.0,
-                56.0,
-                2.0,
-                ColorRgba::white(0.55),
-            );
-            c.draw_icon_iphone(
-                cx + 12.0,
-                stage_cy - 62.0,
-                56.0,
-                2.0,
-                ColorRgba::white(0.35),
-            );
+            // Delicate rim-lit glass outlines replacing heavy flat placeholders
+            c.draw_radial_glow(cx, stage_cy - 66.0, 6.0, 68.0, palette::DUSK_ORB);
+            let back_phone = Rect::new(cx - 8.0, stage_cy - 98.0, 40.0, 66.0);
+            let front_phone = Rect::new(cx - 32.0, stage_cy - 104.0, 42.0, 70.0);
+            c.draw_directional_rim_only(back_phone, 11.0, 8.0, 2.5, 0.45, 0.0);
+            c.draw_icon_iphone(cx + 12.0, stage_cy - 65.0, 56.0, 1.8, palette::HAZE);
+            c.draw_directional_rim_only(front_phone, 12.0, 10.0, 3.0, 0.85, 0.0);
+            c.draw_icon_iphone(cx - 11.0, stage_cy - 69.0, 58.0, 2.0, palette::MIST);
             c.draw_text_centered(
                 &mut self.fonts,
                 "Connect a Phone",
@@ -2926,19 +2243,20 @@ impl LauncherApp {
                 stage_cy - 8.0,
                 24.0,
                 true,
-                ColorRgba::white(0.98),
+                palette::FROST,
             );
-            let desc = "Plug in an iPhone or Android (USB Debugging), use paired Wi-Fi, or switch to AirPlay.";
-            let lines = self.fonts.wrap_lines(desc, 13.0, false, iw.min(390.0));
+            let desc =
+                "Connect via USB, or pair once for Wi-Fi mirroring. Also supports Android USB Debugging & AirPlay.";
+            let lines = self.fonts.wrap_lines(desc, 12.8, false, iw.min(390.0));
             for (i, line) in lines.iter().enumerate() {
                 c.draw_text_centered(
                     &mut self.fonts,
                     line,
                     cx,
                     stage_cy + 28.0 + i as f32 * 18.0,
-                    13.0,
+                    12.8,
                     false,
-                    ColorRgba::white(0.70),
+                    palette::MIST,
                 );
             }
             let has_usb = self.devices.iter().any(|d| d.is_usb());
@@ -2949,14 +2267,9 @@ impl LauncherApp {
                     "Pair Wi-Fi via USB"
                 };
                 let pw = self.fonts.measure_text(pair_label, 11.5, true) + 28.0;
-                let pair_rect = Rect::new(cx - pw * 0.5, stage_cy + 86.0, pw, 28.0);
-                let hover = self.hovered_action == Some(HitAction::PairWifi);
-                c.fill_rounded_rect(
-                    pair_rect,
-                    14.0,
-                    ColorRgba::white(if hover && has_usb { 0.14 } else { 0.08 }),
-                );
-                c.stroke_rounded_rect(pair_rect, 14.0, 1.0, ColorRgba::white(0.20));
+                let pair_rect = Rect::new(cx - pw * 0.5, stage_cy + 88.0, pw, 28.0);
+                let state = self.glass_state(Some(&HitAction::PairWifi), quality, false);
+                c.draw_liquid_glass(pair_rect, 14.0, GlassMaterial::Clear, state, Some(blur));
                 c.draw_text_centered(
                     &mut self.fonts,
                     pair_label,
@@ -2964,7 +2277,11 @@ impl LauncherApp {
                     pair_rect.y + 7.0,
                     11.5,
                     true,
-                    ColorRgba::white(if has_usb { 0.86 } else { 0.45 }),
+                    if has_usb {
+                        palette::FROST
+                    } else {
+                        palette::HAZE
+                    },
                 );
                 if has_usb && !self.pairing_in_progress {
                     self.hit_regions.push(HitRegion {
@@ -2988,18 +2305,18 @@ impl LauncherApp {
             let bh = 16.0 + line_count as f32 * 16.0;
             let by = panel.y + panel.h - pad - bh;
             let brect = Rect::new(cx - max_bw * 0.5, by, max_bw, bh);
-            if is_err {
-                c.fill_rounded_rect(brect, 10.0, ColorRgba::rgba(0.95, 0.22, 0.24, 0.14));
-                c.stroke_rounded_rect(brect, 10.0, 1.0, ColorRgba::rgba(1.0, 0.32, 0.34, 0.34));
+            let tint = if is_err {
+                palette::EMBER_RED
             } else {
-                c.fill_rounded_rect(brect, 10.0, ColorRgba::rgba(0.24, 0.62, 1.0, 0.14));
-                c.stroke_rounded_rect(brect, 10.0, 1.0, ColorRgba::rgba(0.35, 0.72, 1.0, 0.34));
-            }
-            let text_col = if is_err {
-                ColorRgba::rgb(1.0, 0.56, 0.56)
-            } else {
-                ColorRgba::rgb(0.62, 0.86, 1.0)
+                palette::TIDE_BLUE
             };
+            c.draw_liquid_glass(
+                brect,
+                14.0,
+                GlassMaterial::Prominent(tint),
+                GlassState::nested(quality, false, 0.0),
+                Some(blur),
+            );
             for (i, line) in lines.iter().take(3).enumerate() {
                 c.draw_text_centered(
                     &mut self.fonts,
@@ -3008,20 +2325,32 @@ impl LauncherApp {
                     brect.y + 8.0 + i as f32 * 16.0,
                     11.8,
                     false,
-                    text_col,
+                    palette::FROST,
                 );
             }
         }
     }
 
-    fn draw_notifications_stage(&mut self, c: &mut Canvas, panel: Rect) {
-        c.draw_glass_surface(panel, 20.0, 0.06);
+    fn draw_notifications_stage(
+        &mut self,
+        c: &mut Canvas,
+        panel: Rect,
+        quality: GlassQuality,
+        blur: &crate::ui::glass::BlurBuffer,
+    ) {
+        c.draw_liquid_glass(
+            panel,
+            22.0,
+            GlassMaterial::Regular,
+            GlassState::with_shadow(quality, false),
+            Some(blur),
+        );
         let pad = 22.0;
         let ix = panel.x + pad;
         let iw = panel.w - pad * 2.0;
         let mut y = panel.y + pad;
 
-        c.draw_icon_bell(ix + 10.0, y + 10.0, 6.5, ColorRgba::rgb(0.32, 0.68, 1.0));
+        c.draw_icon_bell(ix + 10.0, y + 10.0, 6.5, palette::TIDE_BLUE);
         c.draw_text(
             &mut self.fonts,
             "iPhone Notifications",
@@ -3029,27 +2358,24 @@ impl LauncherApp {
             y + 1.0,
             16.5,
             true,
-            ColorRgba::white(0.98),
+            palette::FROST,
         );
 
         let close_rect = Rect::new(ix + iw - 24.0, y, 24.0, 24.0);
-        c.fill_circle(
-            close_rect.x + 12.0,
-            close_rect.y + 12.0,
+        let close_state =
+            self.glass_state(Some(&HitAction::ToggleNotificationsPanel), quality, false);
+        c.draw_liquid_glass(
+            close_rect,
             12.0,
-            ColorRgba::white(
-                if self.hovered_action == Some(HitAction::ToggleNotificationsPanel) {
-                    0.18
-                } else {
-                    0.08
-                },
-            ),
+            GlassMaterial::Clear,
+            close_state,
+            Some(blur),
         );
         c.draw_icon_close(
             close_rect.x + 12.0,
             close_rect.y + 12.0,
             4.2,
-            ColorRgba::white(0.85),
+            palette::FROST,
         );
         self.hit_regions.push(HitRegion {
             rect: close_rect,
@@ -3058,20 +2384,30 @@ impl LauncherApp {
 
         y += 38.0;
         let status_card = Rect::new(ix, y, iw, 92.0);
-        c.fill_rounded_rect(status_card, 12.0, ColorRgba::white(0.06));
-        c.stroke_rounded_rect(status_card, 12.0, 1.0, ColorRgba::white(0.11));
+        c.fill_rounded_rect(status_card, 14.0, palette::CHROME_BODY.with_alpha(0.36));
+        c.draw_directional_rim_only(status_card, 14.0, 8.0, 2.2, 0.50, 0.0);
 
+        let lower_bluez = self.bluez_status.to_ascii_lowercase();
+        let dot_col = if lower_bluez.contains("connected")
+            || lower_bluez.contains("subscribed")
+            || lower_bluez.contains("active")
+        {
+            palette::LIVE_MINT
+        } else {
+            palette::SIGNAL_AMBER
+        };
+        c.fill_circle(ix + 17.0, y + 18.0, 3.5, dot_col);
         let bluez_line = self
             .fonts
-            .truncate_to_width(&self.bluez_status, 12.0, true, iw - 24.0);
+            .truncate_to_width(&self.bluez_status, 12.0, true, iw - 38.0);
         c.draw_text(
             &mut self.fonts,
             &bluez_line,
-            ix + 12.0,
-            y + 12.0,
+            ix + 26.0,
+            y + 11.0,
             12.0,
             true,
-            ColorRgba::white(0.92),
+            palette::FROST,
         );
         let hint = self.fonts.truncate_to_width(
             "Pair iPhone via Bluetooth and enable Share System Notifications in iPhone Settings.",
@@ -3086,7 +2422,7 @@ impl LauncherApp {
             y + 32.0,
             11.0,
             false,
-            ColorRgba::white(0.62),
+            palette::MIST,
         );
 
         let buttons = [
@@ -3101,9 +2437,8 @@ impl LauncherApp {
         let mut bx = ix + 12.0;
         for (label, action, w) in buttons {
             let r = Rect::new(bx, y + 54.0, w, 26.0);
-            let hover = self.hovered_action.as_ref() == Some(&action);
-            c.fill_rounded_rect(r, 8.0, ColorRgba::white(if hover { 0.16 } else { 0.09 }));
-            c.stroke_rounded_rect(r, 8.0, 1.0, ColorRgba::white(0.18));
+            let state = self.glass_state(Some(&action), quality, false);
+            c.draw_liquid_glass(r, 13.0, GlassMaterial::Clear, state, Some(blur));
             c.draw_text_centered(
                 &mut self.fonts,
                 label,
@@ -3111,7 +2446,7 @@ impl LauncherApp {
                 r.y + 6.5,
                 11.0,
                 true,
-                ColorRgba::white(0.92),
+                palette::FROST,
             );
             self.hit_regions.push(HitRegion { rect: r, action });
             bx += w + 8.0;
@@ -3138,16 +2473,13 @@ impl LauncherApp {
         let chip_w = (iw - 16.0) / 3.0;
         for (i, (label, on, action)) in toggles.into_iter().enumerate() {
             let r = Rect::new(ix + i as f32 * (chip_w + 8.0), y, chip_w, 28.0);
-            c.fill_rounded_rect(
-                r,
-                8.0,
-                if on {
-                    ColorRgba::rgba(0.24, 0.55, 1.0, 0.35)
-                } else {
-                    ColorRgba::white(0.06)
-                },
-            );
-            c.stroke_rounded_rect(r, 8.0, 1.0, ColorRgba::white(if on { 0.34 } else { 0.14 }));
+            let state = self.glass_state(Some(&action), quality, false);
+            let mat = if on {
+                GlassMaterial::Prominent(palette::TIDE_BLUE)
+            } else {
+                GlassMaterial::Clear
+            };
+            c.draw_liquid_glass(r, 14.0, mat, state, Some(blur));
             c.draw_text_centered(
                 &mut self.fonts,
                 label,
@@ -3155,7 +2487,7 @@ impl LauncherApp {
                 r.y + 7.5,
                 11.0,
                 on,
-                ColorRgba::white(if on { 0.96 } else { 0.72 }),
+                if on { palette::FROST } else { palette::MIST },
             );
             self.hit_regions.push(HitRegion { rect: r, action });
         }
@@ -3169,7 +2501,7 @@ impl LauncherApp {
                 y + 70.0,
                 12.0,
                 false,
-                ColorRgba::white(0.55),
+                palette::HAZE,
             );
             return;
         }
@@ -3179,8 +2511,8 @@ impl LauncherApp {
                 break;
             }
             let row = Rect::new(ix, y, iw, 50.0);
-            c.fill_rounded_rect(row, 10.0, ColorRgba::white(0.06));
-            c.stroke_rounded_rect(row, 10.0, 1.0, ColorRgba::white(0.10));
+            c.fill_rounded_rect(row, 12.0, palette::CHROME_BODY.with_alpha(0.32));
+            c.draw_directional_rim_only(row, 12.0, 8.0, 2.0, 0.35, 0.0);
             let headline = format!("{} • {}", notif.app_display_name, notif.title);
             let h_trunc = self
                 .fonts
@@ -3192,7 +2524,7 @@ impl LauncherApp {
                 y + 9.0,
                 12.0,
                 true,
-                ColorRgba::white(0.95),
+                palette::FROST,
             );
             let b_trunc = self
                 .fonts
@@ -3204,60 +2536,54 @@ impl LauncherApp {
                 y + 27.0,
                 11.2,
                 false,
-                ColorRgba::white(0.72),
+                palette::MIST,
             );
             y += 58.0;
         }
     }
 
-    fn draw_primary_button(&mut self, c: &mut Canvas, cx: f32, y: f32, title: &str) {
+    fn draw_primary_button(
+        &mut self,
+        c: &mut Canvas,
+        cx: f32,
+        y: f32,
+        title: &str,
+        quality: GlassQuality,
+        blur: &crate::ui::glass::BlurBuffer,
+    ) {
         let tw = self.fonts.measure_text(title, 14.0, true);
-        let bw = (tw + 66.0).max(176.0);
-        let bh = 40.0;
+        let bw = (tw + 68.0).max(182.0);
+        let bh = 44.0;
         let rect = Rect::new(cx - bw * 0.5, y, bw, bh);
-        let hover = self.hovered_action == Some(HitAction::PrimaryAction);
-        let boost = if hover { 0.08 } else { 0.0 };
-        c.draw_shadow_rounded_rect(rect, 20.0, 12.0, 0.36);
-
-        let (tl, br) = if self.backend_running {
-            (
-                ColorRgba::rgb(0.92 + boost, 0.30, 0.34),
-                ColorRgba::rgb(0.78 + boost, 0.18, 0.24),
-            )
+        let tint = if self.backend_running {
+            palette::EMBER_RED
         } else {
-            (
-                ColorRgba::rgb(0.28 + boost, 0.62 + boost, 1.0),
-                ColorRgba::rgb(0.16 + boost, 0.44 + boost, 0.95),
-            )
+            palette::TIDE_BLUE
         };
-        c.fill_rounded_rect_gradient(rect, 20.0, tl, br);
-        c.stroke_rounded_rect(rect, 20.0, 1.0, ColorRgba::white(0.38));
+        let state = self.glass_state(Some(&HitAction::PrimaryAction), quality, true);
+        c.draw_liquid_glass(
+            rect,
+            22.0,
+            GlassMaterial::Prominent(tint),
+            state,
+            Some(blur),
+        );
 
         let content_w = 18.0 + tw;
         let start_x = cx - content_w * 0.5;
         if self.backend_running {
-            c.draw_icon_stop(
-                start_x + 6.0,
-                rect.y + bh * 0.5,
-                5.5,
-                ColorRgba::white(0.98),
-            );
+            c.draw_icon_stop(start_x + 6.0, rect.y + bh * 0.5, 5.5, palette::FROST);
         } else {
-            c.draw_icon_play(
-                start_x + 6.0,
-                rect.y + bh * 0.5,
-                6.0,
-                ColorRgba::white(0.98),
-            );
+            c.draw_icon_play(start_x + 6.0, rect.y + bh * 0.5, 6.0, palette::FROST);
         }
         c.draw_text(
             &mut self.fonts,
             title,
             start_x + 19.0,
-            rect.y + 11.0,
+            rect.y + 13.0,
             14.0,
             true,
-            ColorRgba::white(0.99),
+            palette::FROST,
         );
         self.hit_regions.push(HitRegion {
             rect,
@@ -3265,20 +2591,37 @@ impl LauncherApp {
         });
     }
 
-    fn draw_settings_modal(&mut self, c: &mut Canvas, lw: f32, lh: f32) {
-        c.fill_rounded_rect(Rect::new(0.0, 0.0, lw, lh), 0.0, ColorRgba::black(0.54));
+    fn draw_settings_modal(
+        &mut self,
+        c: &mut Canvas,
+        lw: f32,
+        lh: f32,
+        quality: GlassQuality,
+        blur: &crate::ui::glass::BlurBuffer,
+    ) {
+        c.fill_rounded_rect(
+            Rect::new(0.0, 0.0, lw, lh),
+            0.0,
+            palette::CONTACT_SHADOW.with_alpha(0.45),
+        );
         // Clear underlying hitboxes so clicks inside modal only interact with modal
         self.hit_regions.clear();
 
-        let mw = 486.0_f32.min(lw - 40.0);
-        let mh = 484.0_f32.min(lh - 20.0);
+        let mw = 488.0_f32.min(lw - 40.0);
+        let mh = 516.0_f32.min(lh - 20.0);
         let modal = Rect::new((lw - mw) * 0.5, (lh - mh) * 0.5, mw, mh);
-        c.draw_glass_surface(modal, 20.0, 0.09);
+        c.draw_liquid_glass(
+            modal,
+            24.0,
+            GlassMaterial::Regular,
+            GlassState::with_shadow(quality, false),
+            Some(blur),
+        );
 
         let pad = 24.0;
         let ix = modal.x + pad;
         let iw = modal.w - pad * 2.0;
-        let mut y = modal.y + 20.0;
+        let mut y = modal.y + 18.0;
 
         c.draw_text(
             &mut self.fonts,
@@ -3287,41 +2630,39 @@ impl LauncherApp {
             y,
             16.5,
             true,
-            ColorRgba::white(0.98),
+            palette::FROST,
         );
         let close_rect = Rect::new(ix + iw - 26.0, y - 2.0, 26.0, 26.0);
-        c.fill_circle(
-            close_rect.x + 13.0,
-            close_rect.y + 13.0,
-            12.0,
-            ColorRgba::white(if self.hovered_action == Some(HitAction::CloseSettings) {
-                0.18
-            } else {
-                0.08
-            }),
+        let close_state = self.glass_state(Some(&HitAction::CloseSettings), quality, false);
+        c.draw_liquid_glass(
+            close_rect,
+            13.0,
+            GlassMaterial::Clear,
+            close_state,
+            Some(blur),
         );
         c.draw_icon_close(
             close_rect.x + 13.0,
             close_rect.y + 13.0,
             4.2,
-            ColorRgba::white(0.85),
+            palette::FROST,
         );
         self.hit_regions.push(HitRegion {
             rect: close_rect,
             action: HitAction::CloseSettings,
         });
 
-        y += 38.0;
+        y += 34.0;
         c.draw_text(
             &mut self.fonts,
             "Connection",
             ix,
             y,
-            12.5,
+            12.2,
             true,
-            ColorRgba::white(0.82),
+            palette::MIST,
         );
-        y += 22.0;
+        y += 20.0;
 
         let modes = [
             (TransportPreference::Auto, "Automatic"),
@@ -3331,34 +2672,34 @@ impl LauncherApp {
         ];
         let seg_w = (iw - 12.0) / 4.0;
         for (i, (mode, label)) in modes.iter().enumerate() {
-            let r = Rect::new(ix + i as f32 * (seg_w + 4.0), y, seg_w, 30.0);
+            let r = Rect::new(ix + i as f32 * (seg_w + 4.0), y, seg_w, 28.0);
             let sel = self.settings.transport == *mode;
-            c.fill_rounded_rect(
+            let action = HitAction::SettingsSelectTransport(*mode);
+            let state = self.glass_state(Some(&action), quality, false);
+            c.draw_liquid_glass(
                 r,
-                8.0,
+                9.0,
                 if sel {
-                    ColorRgba::rgba(0.24, 0.54, 1.0, 0.80)
+                    GlassMaterial::Prominent(palette::TIDE_BLUE)
                 } else {
-                    ColorRgba::white(0.08)
+                    GlassMaterial::Clear
                 },
+                state,
+                Some(blur),
             );
-            c.stroke_rounded_rect(r, 8.0, 1.0, ColorRgba::white(if sel { 0.35 } else { 0.14 }));
             c.draw_text_centered(
                 &mut self.fonts,
                 label,
                 r.x + r.w * 0.5,
-                r.y + 8.0,
+                r.y + 7.5,
                 11.2,
                 sel,
-                ColorRgba::white(if sel { 0.98 } else { 0.78 }),
+                if sel { palette::FROST } else { palette::MIST },
             );
-            self.hit_regions.push(HitRegion {
-                rect: r,
-                action: HitAction::SettingsSelectTransport(*mode),
-            });
+            self.hit_regions.push(HitRegion { rect: r, action });
         }
 
-        y += 40.0;
+        y += 38.0;
         c.draw_text(
             &mut self.fonts,
             "Stream Bitrate (USB / Wi-Fi)",
@@ -3366,7 +2707,7 @@ impl LauncherApp {
             y,
             11.8,
             true,
-            ColorRgba::white(0.82),
+            palette::MIST,
         );
         y += 18.0;
         let bitrates = [
@@ -3378,16 +2719,19 @@ impl LauncherApp {
         for (i, (preset, label)) in bitrates.iter().enumerate() {
             let r = Rect::new(ix + i as f32 * (seg_w + 4.0), y, seg_w, 26.0);
             let sel = self.settings.stream_bitrate == *preset;
-            c.fill_rounded_rect(
+            let action = HitAction::SettingsSelectBitrate(*preset);
+            let state = self.glass_state(Some(&action), quality, false);
+            c.draw_liquid_glass(
                 r,
-                7.0,
+                8.0,
                 if sel {
-                    ColorRgba::rgba(0.24, 0.54, 1.0, 0.80)
+                    GlassMaterial::Prominent(palette::TIDE_BLUE)
                 } else {
-                    ColorRgba::white(0.08)
+                    GlassMaterial::Clear
                 },
+                state,
+                Some(blur),
             );
-            c.stroke_rounded_rect(r, 7.0, 1.0, ColorRgba::white(if sel { 0.35 } else { 0.14 }));
             c.draw_text_centered(
                 &mut self.fonts,
                 label,
@@ -3395,12 +2739,9 @@ impl LauncherApp {
                 r.y + 6.5,
                 10.8,
                 sel,
-                ColorRgba::white(if sel { 0.98 } else { 0.78 }),
+                if sel { palette::FROST } else { palette::MIST },
             );
-            self.hit_regions.push(HitRegion {
-                rect: r,
-                action: HitAction::SettingsSelectBitrate(*preset),
-            });
+            self.hit_regions.push(HitRegion { rect: r, action });
         }
 
         y += 34.0;
@@ -3411,7 +2752,7 @@ impl LauncherApp {
             y,
             11.8,
             true,
-            ColorRgba::white(0.82),
+            palette::MIST,
         );
         y += 18.0;
         let airplay_res = [
@@ -3424,16 +2765,19 @@ impl LauncherApp {
         for (i, (res, label)) in airplay_res.iter().enumerate() {
             let r = Rect::new(ix + i as f32 * (res_seg_w + 4.0), y, res_seg_w, 26.0);
             let sel = self.settings.airplay_resolution == *res;
-            c.fill_rounded_rect(
+            let action = HitAction::SettingsSelectAirplayRes(*res);
+            let state = self.glass_state(Some(&action), quality, false);
+            c.draw_liquid_glass(
                 r,
-                7.0,
+                8.0,
                 if sel {
-                    ColorRgba::rgba(0.24, 0.54, 1.0, 0.80)
+                    GlassMaterial::Prominent(palette::TIDE_BLUE)
                 } else {
-                    ColorRgba::white(0.08)
+                    GlassMaterial::Clear
                 },
+                state,
+                Some(blur),
             );
-            c.stroke_rounded_rect(r, 7.0, 1.0, ColorRgba::white(if sel { 0.35 } else { 0.14 }));
             c.draw_text_centered(
                 &mut self.fonts,
                 label,
@@ -3441,36 +2785,37 @@ impl LauncherApp {
                 r.y + 6.5,
                 10.8,
                 sel,
-                ColorRgba::white(if sel { 0.98 } else { 0.78 }),
+                if sel { palette::FROST } else { palette::MIST },
             );
-            self.hit_regions.push(HitRegion {
-                rect: r,
-                action: HitAction::SettingsSelectAirplayRes(*res),
-            });
+            self.hit_regions.push(HitRegion { rect: r, action });
         }
         let fps_rect = Rect::new(ix + iw - 54.0, y, 54.0, 26.0);
-        c.fill_rounded_rect(fps_rect, 7.0, ColorRgba::white(0.10));
-        c.stroke_rounded_rect(fps_rect, 7.0, 1.0, ColorRgba::white(0.20));
+        let fps_state =
+            self.glass_state(Some(&HitAction::SettingsToggleAirplayFps), quality, false);
+        c.draw_liquid_glass(fps_rect, 8.0, GlassMaterial::Clear, fps_state, Some(blur));
         let fps_lbl = if self.settings.airplay_fps <= 30 {
             "30fps"
         } else {
             "60fps"
         };
-        c.draw_text_centered(
+        let fps_tw = self
+            .fonts
+            .measure_text_kind(fps_lbl, 10.6, FontFaceKind::Mono);
+        c.draw_text_kind(
             &mut self.fonts,
             fps_lbl,
-            fps_rect.x + fps_rect.w * 0.5,
+            fps_rect.x + (fps_rect.w - fps_tw) * 0.5,
             fps_rect.y + 6.5,
-            10.8,
-            true,
-            ColorRgba::white(0.95),
+            10.6,
+            FontFaceKind::Mono,
+            palette::FROST,
         );
         self.hit_regions.push(HitRegion {
             rect: fps_rect,
             action: HitAction::SettingsToggleAirplayFps,
         });
 
-        y += 38.0;
+        y += 36.0;
         let toggles = [
             (
                 "Connect automatically when an iPhone appears",
@@ -3492,45 +2837,89 @@ impl LauncherApp {
                 self.settings.notifications.keep_in_menu_bar,
                 HitAction::ToggleKeepInTray,
             ),
+            (
+                "Show mirror toolbar overlay",
+                self.settings.show_mirror_toolbar,
+                HitAction::ToggleShowMirrorToolbar,
+            ),
         ];
         for (label, enabled, action) in toggles {
-            let row = Rect::new(ix, y, iw, 28.0);
-            let box_rect = Rect::new(ix, y + 5.0, 18.0, 18.0);
+            let row = Rect::new(ix, y, iw, 26.0);
+            let switch_rect = Rect::new(ix, y + 3.0, 36.0, 20.0);
             c.fill_rounded_rect(
-                box_rect,
-                5.0,
+                switch_rect,
+                10.0,
                 if enabled {
-                    ColorRgba::rgba(0.25, 0.58, 1.0, 0.92)
+                    palette::TIDE_BLUE.with_alpha(0.75)
                 } else {
-                    ColorRgba::white(0.08)
+                    palette::CHROME_BODY.with_alpha(0.65)
                 },
             );
-            c.stroke_rounded_rect(box_rect, 5.0, 1.0, ColorRgba::white(0.26));
-            if enabled {
-                c.draw_icon_check(
-                    box_rect.x + 9.0,
-                    box_rect.y + 9.0,
-                    5.5,
-                    ColorRgba::white(0.98),
-                );
-            }
+            c.draw_directional_rim_only(switch_rect, 10.0, 6.0, 2.0, 0.55, 0.0);
+            let knob_cx = if enabled {
+                switch_rect.x + switch_rect.w - 10.0
+            } else {
+                switch_rect.x + 10.0
+            };
+            c.fill_circle(knob_cx, switch_rect.y + 10.0, 7.2, palette::FROST);
             c.draw_text(
                 &mut self.fonts,
                 label,
-                ix + 28.0,
-                y + 6.0,
-                12.0,
+                ix + 46.0,
+                y + 5.0,
+                11.8,
                 false,
-                ColorRgba::white(0.92),
+                palette::FROST,
             );
             self.hit_regions.push(HitRegion { rect: row, action });
-            y += 31.0;
+            y += 28.0;
         }
 
-        y += 12.0;
+        // Glass quality selector row
+        y += 4.0;
+        let quality_row = Rect::new(ix, y, iw, 28.0);
+        c.draw_text(
+            &mut self.fonts,
+            "Glass quality",
+            ix,
+            y + 6.0,
+            11.8,
+            true,
+            palette::MIST,
+        );
+        let quality_pill = Rect::new(ix + iw - 96.0, y + 1.0, 96.0, 26.0);
+        let q_state = self.glass_state(Some(&HitAction::CycleGlassQuality), quality, false);
+        c.draw_liquid_glass(
+            quality_pill,
+            13.0,
+            GlassMaterial::Clear,
+            q_state,
+            Some(blur),
+        );
+        c.draw_text_centered(
+            &mut self.fonts,
+            self.settings.glass_quality.label(),
+            quality_pill.x + quality_pill.w * 0.5,
+            quality_pill.y + 6.5,
+            11.2,
+            true,
+            palette::FROST,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: quality_row,
+            action: HitAction::CycleGlassQuality,
+        });
+
+        y += 38.0;
         let check_btn = Rect::new(ix, y, 124.0, 30.0);
-        c.fill_rounded_rect(check_btn, 9.0, ColorRgba::white(0.10));
-        c.stroke_rounded_rect(check_btn, 9.0, 1.0, ColorRgba::white(0.20));
+        let check_state = self.glass_state(Some(&HitAction::SettingsCheckUpdates), quality, false);
+        c.draw_liquid_glass(
+            check_btn,
+            11.0,
+            GlassMaterial::Clear,
+            check_state,
+            Some(blur),
+        );
         c.draw_text_centered(
             &mut self.fonts,
             if self.is_checking_updates {
@@ -3542,7 +2931,11 @@ impl LauncherApp {
             check_btn.y + 8.0,
             11.3,
             true,
-            ColorRgba::white(if self.is_installing_update { 0.5 } else { 0.95 }),
+            if self.is_installing_update {
+                palette::HAZE
+            } else {
+                palette::FROST
+            },
         );
         if !self.is_checking_updates && !self.is_installing_update {
             self.hit_regions.push(HitRegion {
@@ -3554,24 +2947,14 @@ impl LauncherApp {
         let mut msg_x = ix + 134.0;
         if let Some(update) = &self.available_update {
             let install_btn = Rect::new(msg_x, y, 86.0, 30.0);
-            let hover = self.hovered_action == Some(HitAction::InstallUpdate);
-            c.fill_rounded_rect(
+            let inst_state = self.glass_state(Some(&HitAction::InstallUpdate), quality, false);
+            c.draw_liquid_glass(
                 install_btn,
-                9.0,
-                ColorRgba::rgba(
-                    0.24,
-                    0.55,
-                    1.0,
-                    if self.is_installing_update {
-                        0.45
-                    } else if hover {
-                        1.0
-                    } else {
-                        0.85
-                    },
-                ),
+                11.0,
+                GlassMaterial::Prominent(palette::TIDE_BLUE),
+                inst_state,
+                Some(blur),
             );
-            c.stroke_rounded_rect(install_btn, 9.0, 1.0, ColorRgba::white(0.28));
             let lbl = if self.is_installing_update {
                 "Updating…".to_string()
             } else {
@@ -3585,7 +2968,7 @@ impl LauncherApp {
                 install_btn.y + 8.0,
                 11.0,
                 true,
-                ColorRgba::white(0.98),
+                palette::FROST,
             );
             if !self.is_installing_update {
                 self.hit_regions.push(HitRegion {
@@ -3607,12 +2990,18 @@ impl LauncherApp {
                 y + 8.5,
                 10.8,
                 false,
-                ColorRgba::white(0.68),
+                palette::MIST,
             );
         }
 
-        c.fill_rounded_rect(done_btn, 9.0, ColorRgba::rgba(0.24, 0.55, 1.0, 0.85));
-        c.stroke_rounded_rect(done_btn, 9.0, 1.0, ColorRgba::white(0.32));
+        let done_state = self.glass_state(Some(&HitAction::CloseSettings), quality, false);
+        c.draw_liquid_glass(
+            done_btn,
+            11.0,
+            GlassMaterial::Prominent(palette::TIDE_BLUE),
+            done_state,
+            Some(blur),
+        );
         c.draw_text_centered(
             &mut self.fonts,
             "Done",
@@ -3620,7 +3009,7 @@ impl LauncherApp {
             done_btn.y + 8.0,
             11.8,
             true,
-            ColorRgba::white(0.98),
+            palette::FROST,
         );
         self.hit_regions.push(HitRegion {
             rect: done_btn,
@@ -3628,14 +3017,15 @@ impl LauncherApp {
         });
 
         let ver = Self::app_version_label();
-        c.draw_text_centered(
+        let ver_tw = self.fonts.measure_text_kind(&ver, 10.4, FontFaceKind::Mono);
+        c.draw_text_kind(
             &mut self.fonts,
             &ver,
-            modal.x + modal.w * 0.5,
+            modal.x + (modal.w - ver_tw) * 0.5,
             modal.y + modal.h - 22.0,
-            10.5,
-            false,
-            ColorRgba::white(0.45),
+            10.4,
+            FontFaceKind::Mono,
+            palette::HAZE,
         );
     }
 
@@ -4027,11 +3417,25 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
             } => {
                 if let Some((lx, ly)) = self.cursor_logical {
                     if let Some(action) = self.hit_test(lx, ly) {
+                        self.press_held = true;
+                        self.pressed_action = Some(action.clone());
+                        self.last_anim_tick = Instant::now();
                         self.handle_action(action);
                     } else if self.show_settings {
                         self.show_settings = false;
                         self.request_redraw();
                     }
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if self.press_held {
+                    self.press_held = false;
+                    self.last_anim_tick = Instant::now();
+                    self.request_redraw();
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -4074,7 +3478,16 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(ControlFlow::Wait);
+        if self.step_animations() {
+            self.request_redraw();
+        }
+        if self.is_animating() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(16),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
     }
 }
 

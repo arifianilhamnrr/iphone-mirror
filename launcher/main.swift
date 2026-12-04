@@ -4,7 +4,7 @@ import Network
 import SwiftUI
 
 private enum AppInfo {
-    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.0"
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
     static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
     static let buildNumber = Int(build) ?? 1
     static let isBeta = buildNumber > 1 || version.lowercased().contains("beta")
@@ -236,6 +236,8 @@ final class LauncherModel: ObservableObject {
     @AppStorage("hideNotificationPreviews") var hideNotificationPreviews = false
     @AppStorage("relayEnabled") var relayEnabled = false
     @AppStorage("mutedBundleIDs") var mutedBundleIDsRaw = ""
+    @AppStorage("showMirrorToolbar") var showMirrorToolbar = true
+    @AppStorage("glassQuality") var glassQuality = "full"
 
     private var backend: Process?
     private var scanTask: Task<Void, Never>?
@@ -1161,6 +1163,8 @@ final class LauncherModel: ObservableObject {
         environment["IPHONE_MIRROR_STREAM_BITRATE"] = streamBitrate
         environment["IPHONE_MIRROR_AIRPLAY_RESOLUTION"] = airplayResolution
         environment["IPHONE_MIRROR_AIRPLAY_FPS"] = String(airplayFps)
+        environment["IPHONE_MIRROR_SHOW_TOOLBAR"] = showMirrorToolbar ? "1" : "0"
+        environment["IPHONE_MIRROR_GLASS"] = glassQuality
         if let pending = pendingLaunchBundleID, !pending.isEmpty {
             environment["IPHONE_MIRROR_LAUNCH_BUNDLE_ID"] = pending
             pendingLaunchBundleID = nil
@@ -1252,7 +1256,44 @@ final class LauncherModel: ObservableObject {
     }
 }
 
-// MARK: - Glassmorphism Primitives (macOS 12 Monterey Compatible)
+// MARK: - Liquid Glass Primitives (macOS 12+ with Optical Directional Rim)
+
+enum LiquidPalette {
+    static let abyssInk = Color(red: 0x0E / 255.0, green: 0x10 / 255.0, blue: 0x16 / 255.0)
+    static let deepSlate = Color(red: 0x14 / 255.0, green: 0x18 / 255.0, blue: 0x21 / 255.0)
+    static let tideOrb = Color(red: 0x3E / 255.0, green: 0x6F / 255.0, blue: 0xA8 / 255.0).opacity(0.22)
+    static let duskOrb = Color(red: 0x5B / 255.0, green: 0x4E / 255.0, blue: 0x7A / 255.0).opacity(0.14)
+    static let chromeBody = Color(red: 0x1A / 255.0, green: 0x1E / 255.0, blue: 0x27 / 255.0).opacity(0.78)
+    static let contactShadow = Color(red: 0x05 / 255.0, green: 0x07 / 255.0, blue: 0x0B / 255.0)
+
+    static let frost = Color(red: 0xF4 / 255.0, green: 0xF6 / 255.0, blue: 0xFA / 255.0).opacity(0.96)
+    static let mist = Color(red: 0xF4 / 255.0, green: 0xF6 / 255.0, blue: 0xFA / 255.0).opacity(0.64)
+    static let haze = Color(red: 0xF4 / 255.0, green: 0xF6 / 255.0, blue: 0xFA / 255.0).opacity(0.40)
+
+    static let tideBlue = Color(red: 0x74 / 255.0, green: 0xA9 / 255.0, blue: 0xE8 / 255.0)
+    static let liveMint = Color(red: 0x6C / 255.0, green: 0xCB / 255.0, blue: 0x9A / 255.0)
+    static let signalAmber = Color(red: 0xE8 / 255.0, green: 0xB6 / 255.0, blue: 0x6A / 255.0)
+    static let emberRed = Color(red: 0xE0 / 255.0, green: 0x7A / 255.0, blue: 0x7A / 255.0)
+
+    /// Dual-lobe specular rim stroke aligned to the global upper-left light (-0.55, -0.83)
+    static func directionalRimGradient(
+        primaryStrength: Double = 0.42,
+        secondaryStrength: Double = 0.16
+    ) -> AngularGradient {
+        AngularGradient(
+            gradient: Gradient(stops: [
+                .init(color: frost.opacity(0.04), location: 0.00),
+                .init(color: frost.opacity(secondaryStrength), location: 0.14),
+                .init(color: frost.opacity(0.03), location: 0.30),
+                .init(color: frost.opacity(0.03), location: 0.48),
+                .init(color: frost.opacity(primaryStrength), location: 0.65),
+                .init(color: frost.opacity(0.06), location: 0.84),
+                .init(color: frost.opacity(0.04), location: 1.00),
+            ]),
+            center: .center
+        )
+    }
+}
 
 struct VisualEffectBlur: NSViewRepresentable {
     var material: NSVisualEffectView.Material
@@ -1323,54 +1364,97 @@ struct WindowGlassConfigurator: NSViewRepresentable {
 }
 
 struct GlassSurface<Content: View>: View {
-    var cornerRadius: CGFloat = 18
+    var cornerRadius: CGFloat = 22
     var material: NSVisualEffectView.Material = .hudWindow
     var tintOpacity: Double = 0.08
+    var accentTint: Color? = nil
+    var showShadow: Bool = true
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage("glassQuality") private var glassQuality = "full"
     @ViewBuilder var content: () -> Content
+
+    private var useChromeFallback: Bool {
+        reduceTransparency || glassQuality == "off"
+    }
+
+    private var isLite: Bool {
+        glassQuality == "lite"
+    }
 
     var body: some View {
         ZStack {
-            VisualEffectBlur(material: material, blendingMode: .withinWindow)
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(tintOpacity + 0.06),
-                            Color.white.opacity(tintOpacity * 0.4),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+            if useChromeFallback {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(LiquidPalette.chromeBody)
+            } else {
+                VisualEffectBlur(material: material, blendingMode: .withinWindow)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                (accentTint ?? Color.white).opacity(tintOpacity + 0.06),
+                                LiquidPalette.abyssInk.opacity(0.18),
+                                Color.white.opacity(tintOpacity * 0.25),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
                     )
-                )
+            }
             content()
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(0.38),
-                            Color.white.opacity(0.10),
-                            Color.white.opacity(0.22),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+                    LiquidPalette.directionalRimGradient(
+                        primaryStrength: useChromeFallback ? 0.18 : (isLite ? 0.28 : 0.44),
+                        secondaryStrength: useChromeFallback ? 0.06 : 0.16
                     ),
                     lineWidth: 1
                 )
         )
-        .shadow(color: Color.black.opacity(0.28), radius: 18, x: 0, y: 8)
+        .shadow(
+            color: (showShadow && !isLite && !useChromeFallback)
+                ? LiquidPalette.contactShadow.opacity(0.32)
+                : .clear,
+            radius: 18,
+            x: 0,
+            y: 8
+        )
     }
 }
 
 struct AmbientGlassBackdrop: View {
     var accent: Color
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage("glassQuality") private var glassQuality = "full"
 
     var body: some View {
         ZStack {
-            VisualEffectBlur(material: .underWindowBackground, blendingMode: .behindWindow)
-            Color(red: 0.085, green: 0.09, blue: 0.105).opacity(0.92)
+            if !(reduceTransparency || glassQuality == "off") {
+                VisualEffectBlur(material: .underWindowBackground, blendingMode: .behindWindow)
+            }
+            LinearGradient(
+                colors: [
+                    LiquidPalette.abyssInk.opacity(0.94),
+                    LiquidPalette.deepSlate.opacity(0.92),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            RadialGradient(
+                colors: [LiquidPalette.tideOrb, .clear],
+                center: UnitPoint(x: 0.22, y: 0.20),
+                startRadius: 20,
+                endRadius: 360
+            )
+            RadialGradient(
+                colors: [LiquidPalette.duskOrb, .clear],
+                center: UnitPoint(x: 0.80, y: 0.82),
+                startRadius: 20,
+                endRadius: 320
+            )
         }
         .ignoresSafeArea()
     }
@@ -1384,56 +1468,55 @@ struct DeviceRow: View {
         HStack(spacing: 12) {
             ZStack {
                 Circle()
-                    .fill(
-                        selected
-                            ? Color.white.opacity(0.22)
-                            : Color.white.opacity(0.08)
-                    )
+                    .fill(selected ? LiquidPalette.tideBlue.opacity(0.24) : Color.white.opacity(0.06))
                     .frame(width: 32, height: 32)
                 Image(systemName: device.connection_type == .usb ? "cable.connector" : "wifi")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(selected ? .white : Color(red: 0.45, green: 0.80, blue: 1.0))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(selected ? LiquidPalette.tideBlue : LiquidPalette.mist)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(device.displayName)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(LiquidPalette.frost)
                     .lineLimit(1)
-                Text(device.connection_type.label)
-                    .font(.system(size: 11))
-                    .foregroundColor(selected ? Color.white.opacity(0.82) : Color.white.opacity(0.55))
+                HStack(spacing: 6) {
+                    Text(device.connection_type.label)
+                        .font(.system(size: 11))
+                        .foregroundColor(LiquidPalette.mist)
+                    Text(device.isAndroid ? "H.264" : "HEVC")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(selected ? LiquidPalette.tideBlue : LiquidPalette.haze)
+                }
             }
             Spacer()
             Circle()
-                .fill(selected ? Color.white : Color.green)
+                .fill(selected ? LiquidPalette.liveMint : LiquidPalette.liveMint.opacity(0.85))
                 .frame(width: 7, height: 7)
-                .shadow(color: Color.green.opacity(selected ? 0 : 0.7), radius: 4)
+                .shadow(color: LiquidPalette.liveMint.opacity(selected ? 0.55 : 0.25), radius: 4)
         }
         .padding(.horizontal, 12)
         .frame(height: 54)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(
-                    selected
-                        ? LinearGradient(
+        .background {
+            if selected {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(
+                        LinearGradient(
                             colors: [
-                                Color(red: 0.25, green: 0.55, blue: 1.0).opacity(0.85),
-                                Color(red: 0.18, green: 0.42, blue: 0.92).opacity(0.75),
+                                LiquidPalette.tideBlue.opacity(0.28),
+                                LiquidPalette.tideBlue.opacity(0.14),
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
-                        : LinearGradient(
-                            colors: [Color.white.opacity(0.06), Color.white.opacity(0.02)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(selected ? 0.35 : 0.10), lineWidth: 1)
-        )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.45, secondaryStrength: 0.16), lineWidth: 1)
+                    )
+            } else {
+                Color.clear
+            }
+        }
         .contentShape(Rectangle())
     }
 }
@@ -1441,13 +1524,14 @@ struct DeviceRow: View {
 struct GlassModeSelector: View {
     @Binding var selection: String
     var onSelect: () -> Void
+    @Namespace private var thumbNamespace
 
     var body: some View {
         HStack(spacing: 4) {
             ForEach(TransportMode.allCases) { mode in
                 let isSelected = selection == mode.rawValue
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
                         selection = mode.rawValue
                     }
                     onSelect()
@@ -1458,28 +1542,32 @@ struct GlassModeSelector: View {
                         Text(mode.title)
                             .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
                     }
-                    .foregroundColor(isSelected ? .white : Color.white.opacity(0.65))
+                    .foregroundColor(isSelected ? LiquidPalette.frost : LiquidPalette.mist)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(
-                                isSelected
-                                    ? LinearGradient(
+                    .background {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(
+                                    LinearGradient(
                                         colors: [
-                                            Color.white.opacity(0.24),
-                                            Color.white.opacity(0.10),
+                                            Color.white.opacity(0.22),
+                                            LiquidPalette.tideBlue.opacity(0.14),
                                         ],
-                                        startPoint: .top,
-                                        endPoint: .bottom
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
                                     )
-                                    : LinearGradient(colors: [.clear, .clear], startPoint: .top, endPoint: .bottom)
-                            )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(Color.white.opacity(isSelected ? 0.32 : 0.0), lineWidth: 1)
-                    )
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(
+                                            LiquidPalette.directionalRimGradient(primaryStrength: 0.46, secondaryStrength: 0.16),
+                                            lineWidth: 1
+                                        )
+                                )
+                                .matchedGeometryEffect(id: "modeThumb", in: thumbNamespace)
+                        }
+                    }
                     .contentShape(Rectangle())
                 }
                 .contentShape(Rectangle())
@@ -1489,11 +1577,11 @@ struct GlassModeSelector: View {
         .padding(4)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.black.opacity(0.25))
+                .fill(LiquidPalette.abyssInk.opacity(0.56))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.18, secondaryStrength: 0.06), lineWidth: 1)
         )
     }
 }
@@ -1502,9 +1590,7 @@ struct ContentView: View {
     @EnvironmentObject private var model: LauncherModel
 
     private var stageAccent: Color {
-        model.transport == "airplay"
-            ? Color(red: 0.42, green: 0.72, blue: 1.0)
-            : Color(red: 0.25, green: 0.62, blue: 1.0)
+        LiquidPalette.tideBlue
     }
 
     var body: some View {
@@ -1536,15 +1622,15 @@ struct ContentView: View {
     }
 
     private var sidebarCard: some View {
-        GlassSurface(cornerRadius: 20, material: .hudWindow, tintOpacity: 0.06) {
+        GlassSurface(cornerRadius: 22, material: .hudWindow, tintOpacity: 0.06) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
                     Image(systemName: "iphone.gen3")
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.white)
+                        .foregroundColor(LiquidPalette.frost)
                     Text("iPhone Mirror")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.white)
+                        .foregroundColor(LiquidPalette.frost)
                     Spacer()
                     Button {
                         withAnimation(.easeInOut(duration: 0.16)) {
@@ -1557,17 +1643,17 @@ struct ContentView: View {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: model.bleAncsState.isHealthy ? "bell.badge.fill" : "bell")
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(model.showNotificationsPanel ? .white : Color.white.opacity(0.8))
+                                .foregroundColor(model.showNotificationsPanel ? LiquidPalette.frost : LiquidPalette.mist)
                                 .padding(6)
                                 .background(
                                     (model.showNotificationsPanel
-                                        ? Color(red: 0.28, green: 0.62, blue: 1.0).opacity(0.45)
+                                        ? LiquidPalette.tideBlue.opacity(0.45)
                                         : Color.white.opacity(0.08)),
                                     in: Circle()
                                 )
                             if model.unreadNotificationCount > 0 && !model.showNotificationsPanel {
                                 Circle()
-                                    .fill(Color.blue)
+                                    .fill(LiquidPalette.tideBlue)
                                     .frame(width: 7, height: 7)
                                     .offset(x: -1, y: 1)
                             }
@@ -1578,7 +1664,7 @@ struct ContentView: View {
                     Button { Task { await model.scan(manual: true) } } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(model.isManualScanning ? .white : Color.white.opacity(0.8))
+                            .foregroundColor(model.isManualScanning ? LiquidPalette.frost : LiquidPalette.mist)
                             .rotationEffect(.degrees(model.isManualScanning ? 360 : 0))
                             .animation(
                                 model.isManualScanning
@@ -1589,7 +1675,7 @@ struct ContentView: View {
                             .padding(6)
                             .background(
                                 (model.isManualScanning
-                                    ? Color(red: 0.28, green: 0.62, blue: 1.0).opacity(0.45)
+                                    ? LiquidPalette.tideBlue.opacity(0.45)
                                     : Color.white.opacity(0.08)),
                                 in: Circle()
                             )
@@ -1607,25 +1693,25 @@ struct ContentView: View {
                 if model.transport == "airplay" {
                     HStack(spacing: 8) {
                         Image(systemName: "airplayvideo")
-                            .foregroundColor(Color(red: 0.55, green: 0.85, blue: 1.0))
+                            .foregroundColor(LiquidPalette.tideBlue)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("AirPlay Receiver Mode")
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.white)
+                                .foregroundColor(LiquidPalette.frost)
                             Text(model.selected != nil
                                 ? "Hybrid HID ready via \(model.selected!.displayName)"
                                 : "Standard H.264 wireless receiver")
                                 .font(.system(size: 10.5))
-                                .foregroundColor(Color.white.opacity(0.62))
+                                .foregroundColor(LiquidPalette.mist)
                                 .lineLimit(2)
                         }
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .background(LiquidPalette.tideBlue.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.24, secondaryStrength: 0.08), lineWidth: 1)
                     )
                 }
 
@@ -1633,28 +1719,37 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Image(systemName: model.transport == "airplay" ? "antenna.radiowaves.left.and.right" : "iphone.slash")
                             .font(.system(size: 22, weight: .light))
-                            .foregroundColor(Color.white.opacity(0.65))
-                        Text(model.transport == "airplay" ? "No wired/paired iPhone required" : "No iPhone found")
+                            .foregroundColor(LiquidPalette.mist)
+                        Text(model.transport == "airplay" ? "No wired/paired iPhone required" : "No phone found")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.white)
+                            .foregroundColor(LiquidPalette.frost)
                         Text(
                             model.transport == "airplay"
                                 ? "Start the receiver directly, then pick “iPhone Mirror” in iPhone Control Center."
                                 : (model.transport == "wifi"
                                     ? "Connect once via cable and trust this Mac to mirror over Wi-Fi."
-                                    : "Connect by USB, or pair once by cable for Wi-Fi mirroring.")
+                                    : "Connect via USB, or pair once for Wi-Fi mirroring.")
                         )
                         .font(.system(size: 11.5))
-                        .foregroundColor(Color.white.opacity(0.62))
+                        .foregroundColor(LiquidPalette.mist)
                         .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.top, 6)
                 } else {
                     ScrollView {
-                        LazyVStack(spacing: 6) {
-                            ForEach(model.filteredDevices) { device in
-                                DeviceRow(device: device, selected: model.selected?.id == device.id)
-                                    .onTapGesture { model.selectedID = device.id }
+                        LazyVStack(spacing: 2) {
+                            ForEach(Array(model.filteredDevices.enumerated()), id: \.element.id) { index, device in
+                                let isSel = model.selected?.id == device.id
+                                VStack(spacing: 0) {
+                                    DeviceRow(device: device, selected: isSel)
+                                        .onTapGesture { model.selectedID = device.id }
+                                    if !isSel && index + 1 < model.filteredDevices.count {
+                                        Rectangle()
+                                            .fill(Color.white.opacity(0.08))
+                                            .frame(height: 1)
+                                            .padding(.horizontal, 12)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1664,20 +1759,20 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Discovered on Wi-Fi")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(Color.white.opacity(0.55))
+                            .foregroundColor(LiquidPalette.haze)
                         ForEach(model.uniqueNearbyDevices.prefix(3)) { device in
                             HStack(spacing: 8) {
                                 Image(systemName: "wifi")
                                     .font(.system(size: 11))
-                                    .foregroundColor(Color(red: 0.45, green: 0.80, blue: 1.0))
+                                    .foregroundColor(LiquidPalette.tideBlue)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(device.displayName)
                                         .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundColor(.white)
+                                        .foregroundColor(LiquidPalette.frost)
                                         .lineLimit(1)
                                     Text("Bonjour active")
                                         .font(.system(size: 9.5))
-                                        .foregroundColor(Color.white.opacity(0.5))
+                                        .foregroundColor(LiquidPalette.haze)
                                 }
                             }
                             .padding(.vertical, 2)
@@ -1698,16 +1793,17 @@ struct ContentView: View {
                                 Text("Scanning…")
                             } else {
                                 Circle()
-                                    .fill(model.error == nil ? Color.green : Color.orange)
+                                    .fill(model.error == nil ? LiquidPalette.liveMint : LiquidPalette.signalAmber)
                                     .frame(width: 6, height: 6)
                                 Text(model.transport == "airplay" ? "AirPlay ready" : "Discovery active")
                             }
                         }
                         Text(AppInfo.label)
-                            .foregroundColor(Color.white.opacity(0.42))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(LiquidPalette.haze)
                     }
                     .font(.system(size: 10.5))
-                    .foregroundColor(Color.white.opacity(0.65))
+                    .foregroundColor(LiquidPalette.mist)
                     Spacer()
                     Button {
                         if model.availableUpdate != nil {
@@ -1724,21 +1820,21 @@ struct ContentView: View {
                                     .font(.system(size: 10, weight: .semibold))
                             } else if let update = model.availableUpdate {
                                 Text("v\(update.version)")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             }
                         }
-                        .foregroundColor(model.availableUpdate != nil ? .white : Color.white.opacity(0.72))
+                        .foregroundColor(model.availableUpdate != nil ? LiquidPalette.frost : LiquidPalette.mist)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(
                             (model.availableUpdate != nil
-                                ? Color(red: 0.22, green: 0.56, blue: 1.0).opacity(0.65)
+                                ? LiquidPalette.tideBlue.opacity(0.45)
                                 : Color.white.opacity(0.08)),
                             in: Capsule()
                         )
                         .overlay(
                             Capsule()
-                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                                .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.30, secondaryStrength: 0.10), lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
@@ -1764,26 +1860,26 @@ struct ContentView: View {
                         Circle()
                             .fill(
                                 RadialGradient(
-                                    colors: [Color.white.opacity(0.10), .clear],
+                                    colors: [LiquidPalette.tideOrb, .clear],
                                     center: .center,
                                     startRadius: 8,
-                                    endRadius: 68
+                                    endRadius: 72
                                 )
                             )
-                            .frame(width: 136, height: 136)
+                            .frame(width: 140, height: 140)
                         Image(systemName: "airplayvideo")
                             .font(.system(size: 62, weight: .light))
-                            .foregroundColor(.white)
+                            .foregroundColor(LiquidPalette.frost)
                     }
                     .padding(.bottom, 12)
 
                     Text("AirPlay H.264 Receiver")
                         .font(.system(size: 25, weight: .bold))
-                        .foregroundColor(.white)
+                        .foregroundColor(LiquidPalette.frost)
 
                     Text("Open Control Center → Screen Mirroring on your iPhone and select “iPhone Mirror”.")
                         .font(.system(size: 13))
-                        .foregroundColor(Color.white.opacity(0.75))
+                        .foregroundColor(LiquidPalette.mist)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 380)
                         .padding(.top, 8)
@@ -1798,11 +1894,14 @@ struct ContentView: View {
                         )
                         .font(.system(size: 11.5, weight: .medium))
                     }
-                    .foregroundColor(Color.white.opacity(0.85))
+                    .foregroundColor(LiquidPalette.frost)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
-                    .background(Color.white.opacity(0.09), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
+                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.34, secondaryStrength: 0.12), lineWidth: 1)
+                    )
                     .padding(.top, 16)
 
                     glassPrimaryButton(
@@ -1816,27 +1915,38 @@ struct ContentView: View {
                         Circle()
                             .fill(
                                 RadialGradient(
-                                    colors: [Color.white.opacity(0.10), .clear],
+                                    colors: [LiquidPalette.tideOrb, .clear],
                                     center: .center,
                                     startRadius: 8,
-                                    endRadius: 72
+                                    endRadius: 74
                                 )
                             )
-                            .frame(width: 140, height: 140)
+                            .frame(width: 144, height: 144)
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.45, secondaryStrength: 0.18), lineWidth: 1)
+                            .frame(width: 48, height: 78)
                         Image(systemName: device.connection_type == .usb ? "iphone.gen3" : "iphone.radiowaves.left.and.right")
-                            .font(.system(size: 66, weight: .ultraLight))
-                            .foregroundColor(.white)
+                            .font(.system(size: 62, weight: .ultraLight))
+                            .foregroundColor(LiquidPalette.frost)
                     }
                     .padding(.bottom, 14)
 
                     Text("Ready to mirror")
                         .font(.system(size: 25, weight: .bold))
-                        .foregroundColor(.white)
+                        .foregroundColor(LiquidPalette.frost)
 
-                    Text("\(device.displayName) · \(device.connection_type.label) \(device.isAndroid ? "H.264" : "HEVC")")
-                        .font(.system(size: 13))
-                        .foregroundColor(Color.white.opacity(0.72))
-                        .padding(.top, 6)
+                    HStack(spacing: 6) {
+                        Text("\(device.displayName) · \(device.connection_type.label)")
+                            .font(.system(size: 13))
+                            .foregroundColor(LiquidPalette.mist)
+                        Text(device.isAndroid ? "H.264" : "HEVC")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(LiquidPalette.tideBlue)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(LiquidPalette.tideBlue.opacity(0.16), in: Capsule())
+                    }
+                    .padding(.top, 6)
 
                     glassPrimaryButton(
                         title: model.backendRunning ? "Disconnect" : "Start Mirroring"
@@ -1850,20 +1960,37 @@ struct ContentView: View {
                             .padding(.top, 10)
                     }
                 } else {
-                    Image(systemName: "rectangle.on.rectangle.slash")
-                        .font(.system(size: 56, weight: .ultraLight))
-                        .foregroundColor(Color.white.opacity(0.55))
-                        .padding(.bottom, 18)
+                    ZStack {
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    colors: [LiquidPalette.duskOrb, .clear],
+                                    center: .center,
+                                    startRadius: 6,
+                                    endRadius: 68
+                                )
+                            )
+                            .frame(width: 130, height: 130)
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.28, secondaryStrength: 0.10), lineWidth: 1)
+                            .frame(width: 40, height: 66)
+                            .offset(x: 12, y: 4)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.44, secondaryStrength: 0.16), lineWidth: 1)
+                            .frame(width: 42, height: 70)
+                            .offset(x: -10, y: -4)
+                    }
+                    .padding(.bottom, 14)
 
                     Text("Connect a Phone")
                         .font(.system(size: 24, weight: .bold))
-                        .foregroundColor(.white)
+                        .foregroundColor(LiquidPalette.frost)
 
-                    Text("Plug in an iPhone or Android (USB Debugging), use paired Wi-Fi, or switch to AirPlay.")
+                    Text("Connect via USB, or pair once for Wi-Fi mirroring. Also supports Android USB Debugging & AirPlay.")
                         .font(.system(size: 13))
-                        .foregroundColor(Color.white.opacity(0.70))
+                        .foregroundColor(LiquidPalette.mist)
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 380)
+                        .frame(maxWidth: 390)
                         .padding(.top, 8)
 
                     if model.usbDevice != nil || model.transport == "wifi" {
@@ -1876,18 +2003,18 @@ struct ContentView: View {
                     HStack(spacing: 8) {
                         Image(systemName: model.isPairing ? "arrow.triangle.2.circlepath" : "checkmark.circle.fill")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(Color(red: 0.45, green: 0.90, blue: 0.62))
+                            .foregroundColor(LiquidPalette.liveMint)
                         Text(status)
                             .font(.system(size: 12))
-                            .foregroundColor(.white)
+                            .foregroundColor(LiquidPalette.frost)
                     }
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(LiquidPalette.liveMint.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.green.opacity(0.32), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.34, secondaryStrength: 0.10), lineWidth: 1)
                     )
                     .padding(.top, 16)
                 }
@@ -1895,15 +2022,15 @@ struct ContentView: View {
                 if let error = model.error {
                     Text(error)
                         .font(.system(size: 12))
-                        .foregroundColor(Color(red: 1.0, green: 0.55, blue: 0.55))
+                        .foregroundColor(LiquidPalette.frost)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 400)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(LiquidPalette.emberRed.opacity(0.24), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color.red.opacity(0.32), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.36, secondaryStrength: 0.12), lineWidth: 1)
                         )
                         .padding(.top, 20)
                 }
@@ -1918,7 +2045,7 @@ struct ContentView: View {
         HStack(spacing: 10) {
             Image(systemName: "sparkles")
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(Color(red: 0.48, green: 0.80, blue: 1.0))
+                .foregroundColor(LiquidPalette.tideBlue)
             Text(
                 model.isInstallingUpdate
                     ? (model.updateStatusMessage ?? "Updating to v\(update.version)…")
@@ -1927,7 +2054,7 @@ struct ContentView: View {
                         : "Update available: v\(update.version)"
             )
             .font(.system(size: 12, weight: .semibold))
-            .foregroundColor(.white)
+            .foregroundColor(LiquidPalette.frost)
             .lineLimit(1)
             Spacer()
             if model.isInstallingUpdate {
@@ -1936,7 +2063,7 @@ struct ContentView: View {
                     .scaleEffect(0.7)
                 Text("Updating…")
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(Color.white.opacity(0.85))
+                    .foregroundColor(LiquidPalette.mist)
             } else {
                 if model.updateFailed {
                     Button("Open Page") {
@@ -1944,7 +2071,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(LiquidPalette.frost)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .background(Color.white.opacity(0.14), in: Capsule())
@@ -1954,16 +2081,16 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundColor(.white)
+                .foregroundColor(LiquidPalette.frost)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(Color(red: 0.25, green: 0.56, blue: 1.0), in: Capsule())
+                .background(LiquidPalette.tideBlue.opacity(0.72), in: Capsule())
                 Button {
                     model.updateDismissed = true
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(Color.white.opacity(0.6))
+                        .foregroundColor(LiquidPalette.mist)
                         .padding(4)
                 }
                 .buttonStyle(.plain)
@@ -1971,10 +2098,10 @@ struct ContentView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.34, secondaryStrength: 0.12), lineWidth: 1)
         )
         .padding(.bottom, 12)
     }
@@ -1995,13 +2122,13 @@ struct ContentView: View {
                 Text(model.isPairing ? "Pairing Wi-Fi…" : "Pair Wi-Fi via USB")
                     .font(.system(size: 12.5, weight: .medium))
             }
-            .foregroundColor(model.usbDevice != nil ? .white : Color.white.opacity(0.45))
+            .foregroundColor(model.usbDevice != nil ? LiquidPalette.frost : LiquidPalette.haze)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .background(Color.white.opacity(0.08), in: Capsule())
             .overlay(
                 Capsule()
-                    .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
+                    .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.32, secondaryStrength: 0.12), lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -2014,21 +2141,20 @@ struct ContentView: View {
     }
 
     private func glassPrimaryButton(title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let tint = model.backendRunning ? LiquidPalette.emberRed : LiquidPalette.tideBlue
+        return Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: model.backendRunning ? "stop.fill" : "play.fill")
                     .font(.system(size: 12, weight: .bold))
                 Text(title)
                     .font(.system(size: 14, weight: .semibold))
             }
-            .foregroundColor(.white)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 11)
+            .foregroundColor(LiquidPalette.frost)
+            .padding(.horizontal, 26)
+            .frame(minHeight: 44)
             .background(
                 LinearGradient(
-                    colors: model.backendRunning
-                        ? [Color(red: 0.92, green: 0.30, blue: 0.34), Color(red: 0.78, green: 0.18, blue: 0.24)]
-                        : [Color(red: 0.28, green: 0.62, blue: 1.0), Color(red: 0.16, green: 0.44, blue: 0.95)],
+                    colors: [tint.opacity(0.84), tint.opacity(0.62)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 ),
@@ -2036,9 +2162,9 @@ struct ContentView: View {
             )
             .overlay(
                 Capsule()
-                    .strokeBorder(Color.white.opacity(0.38), lineWidth: 1)
+                    .strokeBorder(LiquidPalette.directionalRimGradient(primaryStrength: 0.56, secondaryStrength: 0.22), lineWidth: 1.2)
             )
-            .shadow(color: (model.backendRunning ? Color.red : Color.blue).opacity(0.42), radius: 14, x: 0, y: 6)
+            .shadow(color: LiquidPalette.contactShadow.opacity(0.38), radius: 14, x: 0, y: 6)
         }
         .buttonStyle(.plain)
         .keyboardShortcut(.defaultAction)
@@ -2064,6 +2190,8 @@ struct SettingsView: View {
     @AppStorage("streamBitrate") private var streamBitrate = "auto"
     @AppStorage("airplayResolution") private var airplayResolution = "1080p"
     @AppStorage("airplayFps") private var airplayFps = 60
+    @AppStorage("showMirrorToolbar") private var showMirrorToolbar = true
+    @AppStorage("glassQuality") private var glassQuality = "full"
 
     var body: some View {
         Form {
@@ -2092,11 +2220,19 @@ struct SettingsView: View {
                     Text("30 fps").tag(30)
                 }
             }
+            Section("Liquid Glass & Mirror Overlay") {
+                Toggle("Show mirror toolbar overlay", isOn: $showMirrorToolbar)
+                Picker("Glass quality", selection: $glassQuality) {
+                    Text("Full").tag("full")
+                    Text("Lite").tag("lite")
+                    Text("Off (Opaque Chrome)").tag("off")
+                }
+            }
             Toggle("Connect automatically when an iPhone appears", isOn: $autoConnect)
             Toggle("Resize the mirror window when orientation changes", isOn: $autoRotate)
             Toggle("Check for updates on launch", isOn: $autoCheckUpdates)
 
-            Section("iPhone Notifications (v0.5)") {
+            Section("iPhone Notifications") {
                 Toggle("Enable iPhone notifications", isOn: $model.notificationsEnabled)
                     .onChange(of: model.notificationsEnabled) { _ in
                         model.handleNotificationsEnabledChanged()
@@ -2157,7 +2293,7 @@ struct SettingsView: View {
         }
         .modifier(GroupedFormStyle())
         .padding(8)
-        .frame(width: 500, height: 550)
+        .frame(width: 500, height: 610)
     }
 }
 
