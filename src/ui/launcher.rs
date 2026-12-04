@@ -17,8 +17,8 @@ use crate::{
     transport::device_scanner::TransportPreference,
     ui::{
         glass::{
-            palette, BackdropCache, Canvas, ColorRgba, FontFaceKind, FontRenderer, GlassMaterial,
-            GlassQuality, GlassState, Rect,
+            palette, BackdropCache, BlurBuffer, Canvas, ColorRgba, FontFaceKind, FontRenderer,
+            GlassMaterial, GlassQuality, GlassState, Rect,
         },
         metal_renderer::MetalRenderer,
         tray::{
@@ -37,6 +37,7 @@ use std::{
     env, fs,
     path::PathBuf,
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use winit::{
@@ -56,6 +57,107 @@ const SIDEBAR_WIDTH: f32 = 286.0;
 const OUTER_PAD: f32 = 14.0;
 const TOP_PAD: f32 = 14.0;
 const PANEL_GAP: f32 = 14.0;
+
+fn launcher_layout_rects(lw: f32, lh: f32) -> (bool, Rect, Rect) {
+    if lw < 760.0 {
+        let bar_rect = Rect::new(OUTER_PAD, TOP_PAD, (lw - OUTER_PAD * 2.0).max(280.0), 114.0);
+        let stage_y = bar_rect.y + bar_rect.h + PANEL_GAP;
+        let stage_rect = Rect::new(
+            OUTER_PAD,
+            stage_y,
+            bar_rect.w,
+            (lh - stage_y - OUTER_PAD).max(220.0),
+        );
+        (true, bar_rect, stage_rect)
+    } else {
+        let sidebar_rect = Rect::new(
+            OUTER_PAD,
+            TOP_PAD,
+            SIDEBAR_WIDTH,
+            (lh - TOP_PAD - OUTER_PAD).max(200.0),
+        );
+        let stage_x = sidebar_rect.x + sidebar_rect.w + PANEL_GAP;
+        let stage_rect = Rect::new(
+            stage_x,
+            TOP_PAD,
+            (lw - stage_x - OUTER_PAD).max(260.0),
+            sidebar_rect.h,
+        );
+        (false, sidebar_rect, stage_rect)
+    }
+}
+
+struct StaticPanelCache {
+    width: usize,
+    height: usize,
+    scale_q100: u32,
+    quality: GlassQuality,
+    compact: bool,
+    pixels: Vec<u32>,
+}
+
+impl StaticPanelCache {
+    fn new() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            scale_q100: 0,
+            quality: GlassQuality::Full,
+            compact: false,
+            pixels: Vec::new(),
+        }
+    }
+
+    fn ensure(
+        &mut self,
+        backdrop: &BackdropCache,
+        scale: f32,
+        quality: GlassQuality,
+        compact: bool,
+        left_or_top: Rect,
+        stage_rect: Rect,
+    ) {
+        let scale_q100 = (scale * 100.0).round() as u32;
+        if self.width == backdrop.width
+            && self.height == backdrop.height
+            && self.scale_q100 == scale_q100
+            && self.quality == quality
+            && self.compact == compact
+            && self.pixels.len() == backdrop.raw.len()
+        {
+            return;
+        }
+        self.width = backdrop.width;
+        self.height = backdrop.height;
+        self.scale_q100 = scale_q100;
+        self.quality = quality;
+        self.compact = compact;
+
+        let mut canvas = Canvas {
+            width: backdrop.width,
+            height: backdrop.height,
+            scale,
+            pixels: std::mem::take(&mut self.pixels),
+        };
+        canvas.from_backdrop(backdrop);
+        let base_state = GlassState::with_shadow(quality, false);
+        canvas.draw_liquid_glass(
+            left_or_top,
+            22.0,
+            GlassMaterial::Regular,
+            base_state,
+            Some(&backdrop.blur),
+        );
+        canvas.draw_liquid_glass(
+            stage_rect,
+            22.0,
+            GlassMaterial::Regular,
+            base_state,
+            Some(&backdrop.blur),
+        );
+        self.pixels = canvas.pixels;
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherSettings {
@@ -374,6 +476,8 @@ struct LauncherApp {
     window: Option<Window>,
     fonts: FontRenderer,
     backdrop: BackdropCache,
+    panel_cache: StaticPanelCache,
+    frame_pixels: Vec<u32>,
     proxy: EventLoopProxy<LauncherEvent>,
     settings: LauncherSettings,
     devices: Vec<LauncherDevice>,
@@ -415,6 +519,7 @@ struct LauncherApp {
     thumb_pos: f32,
     thumb_vel: f32,
     last_anim_tick: Instant,
+    next_anim_frame: Option<Instant>,
     hit_regions: Vec<HitRegion>,
     modifiers: ModifiersState,
     cursor_logical: Option<(f32, f32)>,
@@ -430,6 +535,8 @@ impl LauncherApp {
             window: None,
             fonts: FontRenderer::new(),
             backdrop: BackdropCache::new(),
+            panel_cache: StaticPanelCache::new(),
+            frame_pixels: Vec::new(),
             proxy,
             settings,
             devices: Vec::new(),
@@ -471,6 +578,7 @@ impl LauncherApp {
             thumb_pos,
             thumb_vel: 0.0,
             last_anim_tick: Instant::now(),
+            next_anim_frame: None,
             hit_regions: Vec::new(),
             modifiers: ModifiersState::default(),
             cursor_logical: None,
@@ -519,21 +627,20 @@ impl LauncherApp {
         thumb_moving || press_moving
     }
 
-    fn step_animations(&mut self) -> bool {
-        let now = Instant::now();
-        let dt = now
-            .duration_since(self.last_anim_tick)
-            .as_secs_f32()
-            .clamp(0.001, 0.05);
-        self.last_anim_tick = now;
-
+    fn step_physics(&mut self, elapsed: f32) -> bool {
         let mut changed = false;
         let target = mode_index(self.settings.transport);
-        if (self.thumb_pos - target).abs() > 0.005 || self.thumb_vel.abs() > 0.02 {
-            let accel = 220.0 * (target - self.thumb_pos) - 24.0 * self.thumb_vel;
-            self.thumb_vel += accel * dt;
-            self.thumb_pos += self.thumb_vel * dt;
-            if (self.thumb_pos - target).abs() <= 0.005 && self.thumb_vel.abs() <= 0.02 {
+        if (self.thumb_pos - target).abs() > 0.004 || self.thumb_vel.abs() > 0.015 {
+            // Fixed-substep crisp liquid spring (~0.24s settle) resistant to slow-mo on stalls.
+            let mut rem = elapsed.min(0.10);
+            while rem > 0.0 {
+                let dt = rem.min(0.008);
+                rem -= dt;
+                let accel = 520.0 * (target - self.thumb_pos) - 40.0 * self.thumb_vel;
+                self.thumb_vel += accel * dt;
+                self.thumb_pos += self.thumb_vel * dt;
+            }
+            if (self.thumb_pos - target).abs() <= 0.004 && self.thumb_vel.abs() <= 0.015 {
                 self.thumb_pos = target;
                 self.thumb_vel = 0.0;
             }
@@ -545,17 +652,26 @@ impl LauncherApp {
 
         if self.press_held {
             if self.press_amount < 1.0 {
-                self.press_amount = (self.press_amount + dt / 0.09).min(1.0);
+                self.press_amount = (self.press_amount + elapsed / 0.075).min(1.0);
                 changed = true;
             }
         } else if self.press_amount > 0.0 {
-            self.press_amount = (self.press_amount - dt / 0.14).max(0.0);
+            self.press_amount = (self.press_amount - elapsed / 0.11).max(0.0);
             changed = true;
             if self.press_amount == 0.0 {
                 self.pressed_action = None;
             }
         }
         changed
+    }
+
+    fn step_animations(&mut self, now: Instant) -> bool {
+        let elapsed = now
+            .duration_since(self.last_anim_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.10);
+        self.last_anim_tick = now;
+        self.step_physics(elapsed)
     }
 
     fn tray_menu_state(&self) -> TrayMenuState {
@@ -1238,6 +1354,13 @@ impl LauncherApp {
                 save_launcher_settings(&self.settings);
             }
         }
+        if self.is_animating() {
+            let now = Instant::now();
+            // Apply an immediate initial step so click frames already glide cleanly.
+            self.step_physics(0.014);
+            self.last_anim_tick = now;
+            self.next_anim_frame = Some(now + Duration::from_millis(16));
+        }
         self.request_redraw();
     }
 
@@ -1264,50 +1387,44 @@ impl LauncherApp {
         let lw = (phys.width as f32 / scale).max(320.0);
         let lh = (phys.height as f32 / scale).max(240.0);
 
-        self.backdrop
-            .ensure(phys.width as usize, phys.height as usize, scale);
-        let blur = self.backdrop.blur.clone();
+        let w = phys.width as usize;
+        let h = phys.height as usize;
+        self.backdrop.ensure(w, h, scale);
+        let blur = Arc::clone(&self.backdrop.blur);
         let quality = self.effective_glass_quality(lw, lh);
+        let (compact, primary_panel, stage_rect) = launcher_layout_rects(lw, lh);
+        self.panel_cache.ensure(
+            &self.backdrop,
+            scale,
+            quality,
+            compact,
+            primary_panel,
+            stage_rect,
+        );
 
-        let mut canvas = Canvas::new(phys.width as usize, phys.height as usize, scale);
-        canvas.from_backdrop(&self.backdrop);
+        let mut canvas = Canvas {
+            width: w,
+            height: h,
+            scale,
+            pixels: std::mem::take(&mut self.frame_pixels),
+        };
+        canvas.ensure_size(w, h, scale);
+        if self.panel_cache.pixels.len() == canvas.pixels.len() {
+            canvas.pixels.copy_from_slice(&self.panel_cache.pixels);
+        } else {
+            canvas.from_backdrop(&self.backdrop);
+        }
         self.hit_regions.clear();
 
-        if lw < 760.0 {
-            let bar_rect = Rect::new(OUTER_PAD, TOP_PAD, (lw - OUTER_PAD * 2.0).max(280.0), 114.0);
-            let stage_y = bar_rect.y + bar_rect.h + PANEL_GAP;
-            let stage_rect = Rect::new(
-                OUTER_PAD,
-                stage_y,
-                bar_rect.w,
-                (lh - stage_y - OUTER_PAD).max(220.0),
-            );
-            self.draw_compact_topbar(&mut canvas, bar_rect, quality, &blur);
-            if self.show_notifications_panel {
-                self.draw_notifications_stage(&mut canvas, stage_rect, quality, &blur);
-            } else {
-                self.draw_stage(&mut canvas, stage_rect, quality, &blur);
-            }
+        if compact {
+            self.draw_compact_topbar(&mut canvas, primary_panel, quality, &blur);
         } else {
-            let sidebar_rect = Rect::new(
-                OUTER_PAD,
-                TOP_PAD,
-                SIDEBAR_WIDTH,
-                (lh - TOP_PAD - OUTER_PAD).max(200.0),
-            );
-            let stage_x = sidebar_rect.x + sidebar_rect.w + PANEL_GAP;
-            let stage_rect = Rect::new(
-                stage_x,
-                TOP_PAD,
-                (lw - stage_x - OUTER_PAD).max(260.0),
-                sidebar_rect.h,
-            );
-            self.draw_sidebar(&mut canvas, sidebar_rect, quality, &blur);
-            if self.show_notifications_panel {
-                self.draw_notifications_stage(&mut canvas, stage_rect, quality, &blur);
-            } else {
-                self.draw_stage(&mut canvas, stage_rect, quality, &blur);
-            }
+            self.draw_sidebar(&mut canvas, primary_panel, quality, &blur);
+        }
+        if self.show_notifications_panel {
+            self.draw_notifications_stage(&mut canvas, stage_rect, quality, &blur);
+        } else {
+            self.draw_stage(&mut canvas, stage_rect, quality, &blur);
         }
 
         if self.show_settings {
@@ -1319,6 +1436,7 @@ impl LauncherApp {
                 tracing::warn!(%err, "Failed to present launcher frame");
             }
         }
+        self.frame_pixels = canvas.pixels;
     }
 
     fn draw_compact_topbar(
@@ -1326,15 +1444,8 @@ impl LauncherApp {
         c: &mut Canvas,
         panel: Rect,
         quality: GlassQuality,
-        blur: &crate::ui::glass::BlurBuffer,
+        blur: &BlurBuffer,
     ) {
-        c.draw_liquid_glass(
-            panel,
-            22.0,
-            GlassMaterial::Regular,
-            GlassState::with_shadow(quality, false),
-            Some(blur),
-        );
         let pad = 16.0;
         let ix = panel.x + pad;
         let iw = panel.w - pad * 2.0;
@@ -1531,15 +1642,8 @@ impl LauncherApp {
         c: &mut Canvas,
         panel: Rect,
         quality: GlassQuality,
-        blur: &crate::ui::glass::BlurBuffer,
+        blur: &BlurBuffer,
     ) {
-        c.draw_liquid_glass(
-            panel,
-            22.0,
-            GlassMaterial::Regular,
-            GlassState::with_shadow(quality, false),
-            Some(blur),
-        );
         let pad = 16.0;
         let ix = panel.x + pad;
         let iw = panel.w - pad * 2.0;
@@ -1915,15 +2019,8 @@ impl LauncherApp {
         c: &mut Canvas,
         panel: Rect,
         quality: GlassQuality,
-        blur: &crate::ui::glass::BlurBuffer,
+        blur: &BlurBuffer,
     ) {
-        c.draw_liquid_glass(
-            panel,
-            22.0,
-            GlassMaterial::Regular,
-            GlassState::with_shadow(quality, false),
-            Some(blur),
-        );
         let pad = 32.0;
         let cx = panel.x + panel.w * 0.5;
         let iw = panel.w - pad * 2.0;
@@ -2336,15 +2433,8 @@ impl LauncherApp {
         c: &mut Canvas,
         panel: Rect,
         quality: GlassQuality,
-        blur: &crate::ui::glass::BlurBuffer,
+        blur: &BlurBuffer,
     ) {
-        c.draw_liquid_glass(
-            panel,
-            22.0,
-            GlassMaterial::Regular,
-            GlassState::with_shadow(quality, false),
-            Some(blur),
-        );
         let pad = 22.0;
         let ix = panel.x + pad;
         let iw = panel.w - pad * 2.0;
@@ -3105,10 +3195,14 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
         match event {
             LauncherEvent::ScanRequested => self.trigger_scan(false),
             LauncherEvent::DevicesScanned { manual, result } => {
+                let was_manual_scanning = self.is_manual_scanning;
+                let prev_selected = self.selected_id.clone();
+                let prev_error = self.error.clone();
                 self.is_scanning = false;
                 if manual {
                     self.is_manual_scanning = false;
                 }
+                let mut list_changed = false;
                 match result {
                     Ok(mut scanned) => {
                         scanned.sort_by(|a, b| {
@@ -3117,7 +3211,10 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                             }
                             a.udid.cmp(&b.udid)
                         });
-                        self.devices = scanned;
+                        if self.devices != scanned {
+                            self.devices = scanned;
+                            list_changed = true;
+                        }
                         if !self.backend_running && !self.pairing_in_progress {
                             self.error = None;
                         }
@@ -3135,6 +3232,7 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                     Err(msg) => {
                         if !self.devices.is_empty() {
                             self.devices.clear();
+                            list_changed = true;
                         }
                         if self.settings.transport != TransportPreference::Airplay {
                             self.error = Some(msg);
@@ -3142,7 +3240,14 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                     }
                 }
                 self.sync_tray_state();
-                self.request_redraw();
+                if manual
+                    || was_manual_scanning != self.is_manual_scanning
+                    || list_changed
+                    || prev_selected != self.selected_id
+                    || prev_error != self.error
+                {
+                    self.request_redraw();
+                }
             }
             LauncherEvent::NearbyScanned(nearby) => {
                 if self.nearby_devices != nearby {
@@ -3434,7 +3539,9 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
             } => {
                 if self.press_held {
                     self.press_held = false;
-                    self.last_anim_tick = Instant::now();
+                    let now = Instant::now();
+                    self.last_anim_tick = now;
+                    self.next_anim_frame = Some(now + Duration::from_millis(16));
                     self.request_redraw();
                 }
             }
@@ -3478,13 +3585,27 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.step_animations() {
-            self.request_redraw();
-        }
-        if self.is_animating() {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(16),
-            ));
+        if let Some(target_at) = self.next_anim_frame {
+            let now = Instant::now();
+            if now >= target_at {
+                if self.step_animations(now) {
+                    self.request_redraw();
+                }
+                if self.is_animating() {
+                    let next = now + Duration::from_millis(16);
+                    self.next_anim_frame = Some(next);
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+                } else {
+                    self.next_anim_frame = None;
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                }
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(target_at));
+            }
+        } else if self.is_animating() {
+            let next = Instant::now() + Duration::from_millis(16);
+            self.next_anim_frame = Some(next);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }

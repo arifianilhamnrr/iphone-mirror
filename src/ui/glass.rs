@@ -401,6 +401,43 @@ pub fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r:
 }
 
 #[inline]
+fn rounded_rect_sdf_grad(
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    hw: f32,
+    hh: f32,
+    r: f32,
+) -> (f32, f32, f32) {
+    let dx = px - cx;
+    let dy = py - cy;
+    let sx = if dx >= 0.0 { 1.0 } else { -1.0 };
+    let sy = if dy >= 0.0 { 1.0 } else { -1.0 };
+    let qx = dx.abs() - (hw - r);
+    let qy = dy.abs() - (hh - r);
+    if qx > 0.0 && qy > 0.0 {
+        let len = (qx * qx + qy * qy).sqrt();
+        if len > 1e-4 {
+            (len - r, sx * qx / len, sy * qy / len)
+        } else {
+            (-r, sx * 0.707_106_77, sy * 0.707_106_77)
+        }
+    } else if qx > 0.0 {
+        (qx - r, sx, 0.0)
+    } else if qy > 0.0 {
+        (qy - r, 0.0, sy)
+    } else {
+        // Smooth transition across the 45-degree corner bisector inside the bevel.
+        let edge_t = ((qx - qy) * 0.5 + 0.5).clamp(0.0, 1.0);
+        let gx = sx * edge_t;
+        let gy = sy * (1.0 - edge_t);
+        let glen = (gx * gx + gy * gy).sqrt().max(1e-4);
+        (qx.max(qy) - r, gx / glen, gy / glen)
+    }
+}
+
+#[inline]
 pub fn smin_poly(a: f32, b: f32, k: f32) -> f32 {
     if k <= 0.001 {
         return a.min(b);
@@ -413,7 +450,11 @@ pub fn smin_poly(a: f32, b: f32, k: f32) -> f32 {
 #[inline]
 pub fn bevel_slope(d: f32, bevel: f32, falloff: f32) -> f32 {
     let t = (-d / bevel.max(1.0)).clamp(0.0, 1.0);
-    if falloff > 0.001 {
+    if (falloff - 2.0).abs() < 1e-4 {
+        let inv = 1.0 + 4.0 * t;
+        let raw = (1.0 / (inv * inv) - 0.04) * (1.0 / 0.96);
+        raw.clamp(0.0, 1.0)
+    } else if falloff > 0.001 {
         let g_b = 5.0_f32.powf(-falloff);
         let raw = ((1.0 + 4.0 * t).powf(-falloff) - g_b) / (1.0 - g_b);
         raw.clamp(0.0, 1.0)
@@ -432,8 +473,10 @@ pub fn vibrancy_saturate(c: [f32; 3], sat_factor: f32) -> [f32; 3] {
         let max_c = c[0].max(c[1]).max(c[2]);
         let min_c = c[0].min(c[1]).min(c[2]);
         let sat_now = max_c - min_c;
-        let room = 1.0 - smoothstep(0.2, 0.85, sat_now);
-        let hl = 1.0 - smoothstep(0.75, 0.98, lum);
+        let t_room = ((sat_now - 0.2) * (1.0 / 0.65)).clamp(0.0, 1.0);
+        let room = 1.0 - t_room * t_room * (3.0 - 2.0 * t_room);
+        let t_hl = ((lum - 0.75) * (1.0 / 0.23)).clamp(0.0, 1.0);
+        let hl = 1.0 - t_hl * t_hl * (3.0 - 2.0 * t_hl);
         1.0 + (sat_factor - 1.0) * (0.3 + 0.7 * room * hl)
     };
     [
@@ -446,7 +489,8 @@ pub fn vibrancy_saturate(c: [f32; 3], sat_factor: f32) -> [f32; 3] {
 #[inline]
 pub fn adaptive_tint_pixel(c: [f32; 3]) -> ([f32; 3], f32) {
     let lum = pixel_luminance(c);
-    let e = smoothstep(0.35, 0.75, lum);
+    let t = ((lum - 0.35) * 2.5).clamp(0.0, 1.0);
+    let e = t * t * (3.0 - 2.0 * t);
     let target = 1.0 - e;
     let alpha = 0.14 + 0.08 * e;
     let out = [
@@ -497,14 +541,65 @@ pub fn dual_lobe_specular(
     cov: f32,
 ) -> f32 {
     let facing = nx * (-light_x) + ny * (-light_y);
-    let lobe_f = facing.max(0.0).powf(4.5);
-    let lobe_b = (-facing).max(0.0).powf(4.5);
+    let f = facing.max(0.0);
+    let f2 = f * f;
+    let lobe_f = f2 * f2 * f.sqrt();
+    let b = (-facing).max(0.0);
+    let b2 = b * b;
+    let lobe_b = b2 * b2 * b.sqrt();
     let band_w = (bevel * 0.3).clamp(2.0, rim_band_max.max(2.0));
     let glow_in = ((-d - 1.0) / 2.0).clamp(0.0, 1.0);
-    let glow_decay = (1.0 - (-d - 3.0) / band_w).clamp(0.0, 1.0).powf(1.5);
+    let gd = (1.0 - (-d - 3.0) / band_w).clamp(0.0, 1.0);
+    let glow_decay = gd * gd.sqrt();
     let glow = glow_in * glow_decay * cov;
     let hair = (1.0 - (d + 1.0).abs() / 2.0).clamp(0.0, 1.0) * cov;
     (hair * 0.70 * (lobe_f + lobe_b) + glow * 0.10 * lobe_f) * spec_strength * (1.0 - 0.35 * press)
+}
+
+#[inline]
+fn shade_glass_rgb(mut col: [f32; 3], params: &GlassOpticalParams, is_clear: bool) -> [f32; 3] {
+    col = vibrancy_saturate(col, params.sat_factor);
+    if params.adaptive_tint {
+        col = adaptive_tint_pixel(col).0;
+    } else if is_clear {
+        col = [
+            col[0] + (1.0 - col[0]) * 0.08,
+            col[1] + (1.0 - col[1]) * 0.08,
+            col[2] + (1.0 - col[2]) * 0.08,
+        ];
+    }
+    if params.dim_amount > 0.0 {
+        let k = 1.0 - params.dim_amount;
+        col = [col[0] * k, col[1] * k, col[2] * k];
+    }
+    if params.glass_tint.a > 0.002 {
+        col = prominent_tint_pixel(col, params.glass_tint);
+    }
+    col
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn safe_interior_box(
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+    inset: f32,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let sx0 = ((x0 + inset).ceil() as i32).max(min_x);
+    let sx1 = ((x0 + w - inset).floor() as i32).min(max_x);
+    let sy0 = ((y0 + inset).ceil() as i32).max(min_y);
+    let sy1 = ((y0 + h - inset).floor() as i32).min(max_y);
+    if sx0 <= sx1 && sy0 <= sy1 {
+        Some((sx0, sx1, sy0, sy1))
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -586,6 +681,18 @@ impl BlurBuffer {
     #[inline]
     pub fn sample_bilinear(&self, x: f32, y: f32) -> [f32; 3] {
         sample_xrgb_bilinear(&self.pixels, self.width, self.height, x, y)
+    }
+
+    #[inline]
+    fn sample_row_y(&self, y: f32) -> (usize, usize, f32, f32) {
+        if self.height == 0 || self.pixels.is_empty() {
+            return (0, 0, 0.0, 1.0);
+        }
+        let fy = y.clamp(0.0, (self.height - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(self.height - 1);
+        let ty = fy - y0 as f32;
+        (y0 * self.width, y1 * self.width, ty, 1.0 - ty)
     }
 }
 
@@ -692,7 +799,7 @@ pub struct BackdropCache {
     pub height: usize,
     pub scale_q100: u32,
     pub raw: Vec<u32>,
-    pub blur: BlurBuffer,
+    pub blur: Arc<BlurBuffer>,
 }
 
 impl Default for BackdropCache {
@@ -708,7 +815,7 @@ impl BackdropCache {
             height: 0,
             scale_q100: 0,
             raw: Vec::new(),
-            blur: BlurBuffer::empty(),
+            blur: Arc::new(BlurBuffer::empty()),
         }
     }
 
@@ -773,14 +880,15 @@ impl BackdropCache {
         }
 
         let blur_px = (18.0 * scale).round() as usize;
-        self.blur = BlurBuffer::from_region_blur(
+        let downscale = if width.max(height) >= 960 { 6 } else { 4 };
+        self.blur = Arc::new(BlurBuffer::from_region_blur(
             &self.raw,
             width,
             height,
             (0, 0, width, height),
-            4,
+            downscale,
             blur_px,
-        );
+        ));
     }
 }
 
@@ -1219,7 +1327,19 @@ impl Canvas {
         }
     }
 
+    pub fn ensure_size(&mut self, width: usize, height: usize, scale: f32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.scale = scale.max(0.5);
+        if self.width != w || self.height != h {
+            self.width = w;
+            self.height = h;
+            self.pixels.resize(w * h, 0xFF0E_1016);
+        }
+    }
+
     pub fn from_backdrop(&mut self, cache: &BackdropCache) {
+        self.ensure_size(cache.width, cache.height, self.scale);
         if cache.raw.len() == self.pixels.len() {
             self.pixels.copy_from_slice(&cache.raw);
         }
@@ -1271,19 +1391,54 @@ impl Canvas {
         let max_x = ((x0 + w).ceil() as i32 + 1).min(self.width as i32 - 1);
         let min_y = (y0.floor() as i32 - 1).max(0);
         let max_y = ((y0 + h).ceil() as i32 + 1).min(self.height as i32 - 1);
+        let uniform = top_left.r == bottom_right.r
+            && top_left.g == bottom_right.g
+            && top_left.b == bottom_right.b
+            && top_left.a == bottom_right.a;
+        let safe = safe_interior_box(x0, y0, w, h, r.max(1.0) + 1.0, min_x, max_x, min_y, max_y);
 
         for py in min_y..=max_y {
             let fy = py as f32 + 0.5;
             let ty = ((fy - y0) / h).clamp(0.0, 1.0);
-            for px in min_x..=max_x {
+            let row_off = (py as usize) * self.width;
+            let in_safe_y = safe.is_some_and(|(_, _, sy0, sy1)| py >= sy0 && py <= sy1);
+            let mut px = min_x;
+            while px <= max_x {
+                if in_safe_y {
+                    if let Some((sx0, sx1, _, _)) = safe {
+                        if px == sx0 {
+                            if uniform {
+                                for ipx in sx0..=sx1 {
+                                    let idx = row_off + ipx as usize;
+                                    self.pixels[idx] =
+                                        ColorRgba::blend_argb(self.pixels[idx], top_left);
+                                }
+                            } else {
+                                for ipx in sx0..=sx1 {
+                                    let tx = (((ipx as f32 + 0.5) - x0) / w).clamp(0.0, 1.0);
+                                    let col = top_left.lerp(bottom_right, (tx + ty) * 0.5);
+                                    let idx = row_off + ipx as usize;
+                                    self.pixels[idx] = ColorRgba::blend_argb(self.pixels[idx], col);
+                                }
+                            }
+                            px = sx1 + 1;
+                            continue;
+                        }
+                    }
+                }
                 let fx = px as f32 + 0.5;
                 let d = rounded_rect_sdf(fx, fy, cx, cy, hw, hh, r);
                 if d < 0.75 {
                     let aa = (0.75 - d).clamp(0.0, 1.0);
-                    let tx = ((fx - x0) / w).clamp(0.0, 1.0);
-                    let col = top_left.lerp(bottom_right, (tx + ty) * 0.5).with_alpha(aa);
+                    let col = if uniform {
+                        top_left.with_alpha(aa)
+                    } else {
+                        let tx = ((fx - x0) / w).clamp(0.0, 1.0);
+                        top_left.lerp(bottom_right, (tx + ty) * 0.5).with_alpha(aa)
+                    };
                     self.blend_at(px, py, col);
                 }
+                px += 1;
             }
         }
     }
@@ -1412,16 +1567,29 @@ impl Canvas {
         let min_y = ((y0 - pad).floor() as i32).max(0);
         let max_y = ((y0 + h + pad).ceil() as i32).min(self.height as i32 - 1);
 
+        // Skip interior pixels where `d <= -1.0` to avoid millions of redundant SDF evaluations.
+        let safe = safe_interior_box(x0, y0, w, h, r.max(2.0), min_x, max_x, min_y, max_y);
+        let inv_pad = 1.0 / pad.max(1.0);
         for py in min_y..=max_y {
             let fy = py as f32 + 0.5;
-            for px in min_x..=max_x {
+            let in_safe_y = safe.is_some_and(|(_, _, sy0, sy1)| py >= sy0 && py <= sy1);
+            let mut px = min_x;
+            while px <= max_x {
+                if in_safe_y {
+                    if let Some((sx0, sx1, _, _)) = safe {
+                        if px == sx0 {
+                            px = sx1 + 1;
+                            continue;
+                        }
+                    }
+                }
                 let fx = px as f32 + 0.5;
                 let d = rounded_rect_sdf(fx, fy, cx, cy, hw, hh, r);
                 if d > -1.0 && d < pad {
-                    let t = (1.0 - (d.max(0.0) / pad.max(1.0))).clamp(0.0, 1.0);
-                    let alpha = t * t * opacity;
-                    self.blend_at(px, py, palette::CONTACT_SHADOW.with_alpha(alpha));
+                    let t = (1.0 - d.max(0.0) * inv_pad).clamp(0.0, 1.0);
+                    self.blend_at(px, py, palette::CONTACT_SHADOW.with_alpha(t * t * opacity));
                 }
+                px += 1;
             }
         }
     }
@@ -1435,6 +1603,25 @@ impl Canvas {
         material: GlassMaterial,
         state: GlassState,
         blur_sample: Option<&BlurBuffer>,
+    ) -> bool {
+        let Some(blur) = blur_sample else {
+            return self.draw_liquid_glass_impl(rect, radius, material, state, None);
+        };
+        let shifted = BlurOffsetSample {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            blur,
+        };
+        self.draw_liquid_glass_impl(rect, radius, material, state, Some(&shifted))
+    }
+
+    fn draw_liquid_glass_impl(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        material: GlassMaterial,
+        state: GlassState,
+        blur_opt: Option<&BlurOffsetSample<'_>>,
     ) -> bool {
         let effective_material = if state.quality == GlassQuality::Off || state.high_contrast {
             GlassMaterial::Chrome
@@ -1461,7 +1648,7 @@ impl Canvas {
             self.draw_contact_shadow(rect, radius, spread, op);
         }
 
-        if matches!(effective_material, GlassMaterial::Chrome) || blur_sample.is_none() {
+        if matches!(effective_material, GlassMaterial::Chrome) || blur_opt.is_none() {
             let fill = match effective_material {
                 GlassMaterial::Chrome => palette::CHROME_BODY,
                 GlassMaterial::Prominent(tint) => tint.with_alpha(0.76),
@@ -1485,7 +1672,8 @@ impl Canvas {
             return false;
         }
 
-        let blur = blur_sample.expect("checked Some above");
+        let blur = blur_opt.expect("checked Some above");
+        let is_clear = matches!(effective_material, GlassMaterial::Clear);
         let do_refract = state.quality == GlassQuality::Full;
         let r = (radius * s).min(w * 0.5).min(h * 0.5);
         let cx = x0 + w * 0.5;
@@ -1510,32 +1698,119 @@ impl Canvas {
         let min_y = (y0.floor() as i32 - 1).max(0);
         let max_y = ((y0 + h).ceil() as i32 + 1).min(self.height as i32 - 1);
 
-        let inv_div = 1.0 / blur.scale_div.max(1.0);
+        let safe = safe_interior_box(
+            x0,
+            y0,
+            w,
+            h,
+            r.max(bevel_px + 2.5) + 1.0,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        );
+        let inv_div = 1.0 / blur.blur.scale_div.max(1.0);
+        let bw = blur.blur.width;
+        let x_lut: Vec<(usize, usize, f32)> = if let Some((sx0, sx1, _, _)) = safe {
+            if bw > 0 && !blur.blur.pixels.is_empty() {
+                let max_bx = bw - 1;
+                (sx0..=sx1)
+                    .map(|ipx| {
+                        let fx_b = (((ipx as f32 + 0.5) - blur.origin_x) * inv_div)
+                            .clamp(0.0, max_bx as f32);
+                        let x0_b = fx_b.floor() as usize;
+                        let x1_b = (x0_b + 1).min(max_bx);
+                        (x0_b, x1_b, fx_b - x0_b as f32)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let mut lum_sum = 0.0_f64;
         let mut lum_samples = 0_u64;
 
         for py in min_y..=max_y {
             let fy = py as f32 + 0.5;
-            for px in min_x..=max_x {
+            let row_off = (py as usize) * self.width;
+            let in_safe_y = safe.is_some_and(|(_, _, sy0, sy1)| py >= sy0 && py <= sy1);
+            let mut px = min_x;
+            while px <= max_x {
+                if in_safe_y {
+                    if let Some((sx0, sx1, _, _)) = safe {
+                        if px == sx0 {
+                            if x_lut.is_empty() {
+                                let fallback = [0.06_f32, 0.07, 0.09];
+                                let shaded = shade_glass_rgb(fallback, &params, is_clear);
+                                let packed =
+                                    ColorRgba::rgba(shaded[0], shaded[1], shaded[2], 1.0).to_xrgb();
+                                self.pixels[row_off + sx0 as usize..=row_off + sx1 as usize]
+                                    .fill(packed);
+                            } else {
+                                let (by0, by1, ty, inv_ty) =
+                                    blur.blur.sample_row_y((fy - blur.origin_y) * inv_div);
+                                let b_row0 = &blur.blur.pixels[by0..by0 + bw];
+                                let b_row1 = &blur.blur.pixels[by1..by1 + bw];
+                                let dst_row = &mut self.pixels
+                                    [row_off + sx0 as usize..=row_off + sx1 as usize];
+                                const INV255: f32 = 1.0 / 255.0;
+                                for (idx, &(x0_b, x1_b, tx)) in x_lut.iter().enumerate() {
+                                    let ipx = sx0 + idx as i32;
+                                    let inv_tx = 1.0 - tx;
+                                    let p00 = b_row0[x0_b];
+                                    let p10 = b_row0[x1_b];
+                                    let p01 = b_row1[x0_b];
+                                    let p11 = b_row1[x1_b];
+                                    let w00 = inv_tx * inv_ty;
+                                    let w10 = tx * inv_ty;
+                                    let w01 = inv_tx * ty;
+                                    let w11 = tx * ty;
+                                    let raw = [
+                                        (((p00 >> 16) & 0xFF) as f32 * w00
+                                            + ((p10 >> 16) & 0xFF) as f32 * w10
+                                            + ((p01 >> 16) & 0xFF) as f32 * w01
+                                            + ((p11 >> 16) & 0xFF) as f32 * w11)
+                                            * INV255,
+                                        (((p00 >> 8) & 0xFF) as f32 * w00
+                                            + ((p10 >> 8) & 0xFF) as f32 * w10
+                                            + ((p01 >> 8) & 0xFF) as f32 * w01
+                                            + ((p11 >> 8) & 0xFF) as f32 * w11)
+                                            * INV255,
+                                        ((p00 & 0xFF) as f32 * w00
+                                            + (p10 & 0xFF) as f32 * w10
+                                            + (p01 & 0xFF) as f32 * w01
+                                            + (p11 & 0xFF) as f32 * w11)
+                                            * INV255,
+                                    ];
+                                    if ((ipx + py) & 3) == 0 {
+                                        lum_sum += pixel_luminance(raw) as f64;
+                                        lum_samples += 1;
+                                    }
+                                    let shaded = shade_glass_rgb(raw, &params, is_clear);
+                                    let rr = (shaded[0] * 255.0 + 0.5) as u32;
+                                    let gg = (shaded[1] * 255.0 + 0.5) as u32;
+                                    let bb = (shaded[2] * 255.0 + 0.5) as u32;
+                                    dst_row[idx] = 0xFF00_0000 | (rr << 16) | (gg << 8) | bb;
+                                }
+                            }
+                            px = sx1 + 1;
+                            continue;
+                        }
+                    }
+                }
+
                 let fx = px as f32 + 0.5;
-                let d = rounded_rect_sdf(fx, fy, cx, cy, hw, hh, r);
+                let (d, nx, ny) = rounded_rect_sdf_grad(fx, fy, cx, cy, hw, hh, r);
                 let cov = (0.5 - d / 1.5).clamp(0.0, 1.0);
                 if cov <= 0.004 {
+                    px += 1;
                     continue;
                 }
 
                 let in_bevel = -d < bevel_px + 2.0;
                 let (mut col, spec) = if in_bevel {
-                    let gx = rounded_rect_sdf(fx + 1.0, fy, cx, cy, hw, hh, r)
-                        - rounded_rect_sdf(fx - 1.0, fy, cx, cy, hw, hh, r);
-                    let gy = rounded_rect_sdf(fx, fy + 1.0, cx, cy, hw, hh, r)
-                        - rounded_rect_sdf(fx, fy - 1.0, cx, cy, hw, hh, r);
-                    let glen = (gx * gx + gy * gy).sqrt();
-                    let (nx, ny) = if glen > 0.0001 {
-                        (gx / glen, gy / glen)
-                    } else {
-                        (0.0, -1.0)
-                    };
                     let slope = if do_refract {
                         bevel_slope(d, bevel_px, 2.0)
                     } else {
@@ -1555,18 +1830,12 @@ impl Canvas {
                     }
                     let c = if do_refract && slope > 0.001 && params.dispersion > 0.001 {
                         let disp = params.dispersion * slope;
-                        let r_c = blur.sample_bilinear(
-                            (fx + ox * (1.0 - disp)) * inv_div,
-                            (fy + oy * (1.0 - disp)) * inv_div,
-                        )[0];
-                        let g_c = blur.sample_bilinear((fx + ox) * inv_div, (fy + oy) * inv_div)[1];
-                        let b_c = blur.sample_bilinear(
-                            (fx + ox * (1.0 + disp)) * inv_div,
-                            (fy + oy * (1.0 + disp)) * inv_div,
-                        )[2];
+                        let r_c = blur.sample(fx + ox * (1.0 - disp), fy + oy * (1.0 - disp))[0];
+                        let g_c = blur.sample(fx + ox, fy + oy)[1];
+                        let b_c = blur.sample(fx + ox * (1.0 + disp), fy + oy * (1.0 + disp))[2];
                         [r_c, g_c, b_c]
                     } else {
-                        blur.sample_bilinear((fx + ox) * inv_div, (fy + oy) * inv_div)
+                        blur.sample(fx + ox, fy + oy)
                     };
                     let spec = dual_lobe_specular(
                         d,
@@ -1582,35 +1851,14 @@ impl Canvas {
                     );
                     (c, spec)
                 } else {
-                    (blur.sample_bilinear(fx * inv_div, fy * inv_div), 0.0)
+                    (blur.sample(fx, fy), 0.0)
                 };
-
-                col = vibrancy_saturate(col, params.sat_factor);
 
                 if ((px + py) & 3) == 0 {
                     lum_sum += pixel_luminance(col) as f64;
                     lum_samples += 1;
                 }
-
-                if params.adaptive_tint {
-                    let (t_col, _) = adaptive_tint_pixel(col);
-                    col = t_col;
-                } else if matches!(effective_material, GlassMaterial::Clear) {
-                    let clear_a = 0.08;
-                    col = [
-                        col[0] + (1.0 - col[0]) * clear_a,
-                        col[1] + (1.0 - col[1]) * clear_a,
-                        col[2] + (1.0 - col[2]) * clear_a,
-                    ];
-                }
-                if params.dim_amount > 0.0 {
-                    let k = 1.0 - params.dim_amount;
-                    col = [col[0] * k, col[1] * k, col[2] * k];
-                }
-                if params.glass_tint.a > 0.002 {
-                    col = prominent_tint_pixel(col, params.glass_tint);
-                }
-
+                col = shade_glass_rgb(col, &params, is_clear);
                 col = [
                     (col[0] + spec).clamp(0.0, 1.0),
                     (col[1] + spec).clamp(0.0, 1.0),
@@ -1618,14 +1866,11 @@ impl Canvas {
                 ];
 
                 self.blend_at(px, py, ColorRgba::rgba(col[0], col[1], col[2], cov));
+                px += 1;
             }
         }
 
-        if lum_samples > 0 {
-            (lum_sum / lum_samples as f64) > 0.62
-        } else {
-            false
-        }
+        lum_samples > 0 && (lum_sum / lum_samples as f64) > 0.62
     }
 
     /// Draws only the directional dual-lobe specular rim (used for rim-only phone silhouettes & Chrome fallback).
@@ -1659,25 +1904,37 @@ impl Canvas {
         let min_y = (y0.floor() as i32 - 1).max(0);
         let max_y = ((y0 + h).ceil() as i32 + 1).min(self.height as i32 - 1);
 
+        let safe = safe_interior_box(
+            x0,
+            y0,
+            w,
+            h,
+            r.max(band_limit) + 1.0,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        );
         for py in min_y..=max_y {
             let fy = py as f32 + 0.5;
-            for px in min_x..=max_x {
+            let in_safe_y = safe.is_some_and(|(_, _, sy0, sy1)| py >= sy0 && py <= sy1);
+            let mut px = min_x;
+            while px <= max_x {
+                if in_safe_y {
+                    if let Some((sx0, sx1, _, _)) = safe {
+                        if px == sx0 {
+                            px = sx1 + 1;
+                            continue;
+                        }
+                    }
+                }
                 let fx = px as f32 + 0.5;
-                let d = rounded_rect_sdf(fx, fy, cx, cy, hw, hh, r);
+                let (d, nx, ny) = rounded_rect_sdf_grad(fx, fy, cx, cy, hw, hh, r);
                 let cov = (0.5 - d / 1.5).clamp(0.0, 1.0);
                 if cov <= 0.004 || -d > band_limit {
+                    px += 1;
                     continue;
                 }
-                let gx = rounded_rect_sdf(fx + 1.0, fy, cx, cy, hw, hh, r)
-                    - rounded_rect_sdf(fx - 1.0, fy, cx, cy, hw, hh, r);
-                let gy = rounded_rect_sdf(fx, fy + 1.0, cx, cy, hw, hh, r)
-                    - rounded_rect_sdf(fx, fy - 1.0, cx, cy, hw, hh, r);
-                let glen = (gx * gx + gy * gy).sqrt();
-                let (nx, ny) = if glen > 0.0001 {
-                    (gx / glen, gy / glen)
-                } else {
-                    (0.0, -1.0)
-                };
                 let spec = dual_lobe_specular(
                     d,
                     nx,
@@ -1693,6 +1950,7 @@ impl Canvas {
                 if spec > 0.004 {
                     self.blend_at(px, py, ColorRgba::white(spec.clamp(0.0, 1.0)));
                 }
+                px += 1;
             }
         }
     }
@@ -1731,11 +1989,8 @@ impl Canvas {
         let hw2 = sec.w * 0.5 * s;
         let hh2 = sec.h * 0.5 * s;
 
-        let sdf = |fx: f32, fy: f32| -> f32 {
-            let d1 = rounded_rect_sdf(fx, fy, cx1, cy1, hw1, hh1, r_px.min(hw1).min(hh1));
-            let d2 = rounded_rect_sdf(fx, fy, cx2, cy2, hw2, hh2, r_px.min(hw2).min(hh2));
-            smin_poly(d1, d2, k_px)
-        };
+        let r1 = r_px.min(hw1).min(hh1);
+        let r2 = r_px.min(hw2).min(hh2);
 
         let effective = if state.quality == GlassQuality::Off || state.high_contrast {
             GlassMaterial::Chrome
@@ -1743,6 +1998,7 @@ impl Canvas {
             material
         };
         let params = effective.params();
+        let is_clear = matches!(effective, GlassMaterial::Clear);
         let bevel_px = (params.bevel * s).max(2.0);
         let refract_px = if state.quality == GlassQuality::Full {
             params.refract_px * s * (1.0 + 0.6 * state.press)
@@ -1754,57 +2010,69 @@ impl Canvas {
         let max_x = ((max_rx * s).ceil() as i32 + 1).min(self.width as i32 - 1);
         let min_y = ((min_ry * s).floor() as i32 - 1).max(0);
         let max_y = ((max_ry * s).ceil() as i32 + 1).min(self.height as i32 - 1);
+        let inv_div = blur_sample
+            .map(|b| 1.0 / b.scale_div.max(1.0))
+            .unwrap_or(1.0);
 
         for py in min_y..=max_y {
             let fy = py as f32 + 0.5;
             for px in min_x..=max_x {
                 let fx = px as f32 + 0.5;
-                let d = sdf(fx, fy);
+                let (d1, nx1, ny1) = rounded_rect_sdf_grad(fx, fy, cx1, cy1, hw1, hh1, r1);
+                let (d2, nx2, ny2) = rounded_rect_sdf_grad(fx, fy, cx2, cy2, hw2, hh2, r2);
+                let (d, w1) = if k_px <= 0.001 {
+                    if d1 <= d2 {
+                        (d1, 1.0)
+                    } else {
+                        (d2, 0.0)
+                    }
+                } else {
+                    let h = (0.5 + 0.5 * (d2 - d1) / k_px).clamp(0.0, 1.0);
+                    let mix_val = d2 + (d1 - d2) * h - k_px * h * (1.0 - h);
+                    (mix_val, h)
+                };
                 let cov = (0.5 - d / 1.5).clamp(0.0, 1.0);
                 if cov <= 0.004 {
                     continue;
                 }
-                let gx = sdf(fx + 1.0, fy) - sdf(fx - 1.0, fy);
-                let gy = sdf(fx, fy + 1.0) - sdf(fx, fy - 1.0);
+                let gx = nx1 * w1 + nx2 * (1.0 - w1);
+                let gy = ny1 * w1 + ny2 * (1.0 - w1);
                 let glen = (gx * gx + gy * gy).sqrt();
                 let (nx, ny) = if glen > 0.0001 {
                     (gx / glen, gy / glen)
                 } else {
                     (0.0, -1.0)
                 };
-                let slope = if refract_px > 0.0 {
+                let slope = if refract_px > 0.0 && -d < bevel_px + 2.0 {
                     bevel_slope(d, bevel_px, 2.0)
                 } else {
                     0.0
                 };
                 let mut col = if let Some(blur) = blur_sample {
-                    let inv = 1.0 / blur.scale_div.max(1.0);
                     blur.sample_bilinear(
-                        (fx - nx * slope * refract_px) * inv,
-                        (fy - ny * slope * refract_px) * inv,
+                        (fx - nx * slope * refract_px) * inv_div,
+                        (fy - ny * slope * refract_px) * inv_div,
                     )
                 } else {
                     [0.14, 0.17, 0.22]
                 };
-                col = vibrancy_saturate(col, params.sat_factor);
-                if params.adaptive_tint {
-                    col = adaptive_tint_pixel(col).0;
-                }
-                if params.glass_tint.a > 0.002 {
-                    col = prominent_tint_pixel(col, params.glass_tint);
-                }
-                let spec = dual_lobe_specular(
-                    d,
-                    nx,
-                    ny,
-                    GLOBAL_LIGHT_X,
-                    GLOBAL_LIGHT_Y,
-                    bevel_px,
-                    params.rim_band_max * s,
-                    params.spec_strength,
-                    state.press,
-                    cov,
-                );
+                col = shade_glass_rgb(col, &params, is_clear);
+                let spec = if -d < bevel_px + 2.0 {
+                    dual_lobe_specular(
+                        d,
+                        nx,
+                        ny,
+                        GLOBAL_LIGHT_X,
+                        GLOBAL_LIGHT_Y,
+                        bevel_px,
+                        params.rim_band_max * s,
+                        params.spec_strength,
+                        state.press,
+                        cov,
+                    )
+                } else {
+                    0.0
+                };
                 self.blend_at(
                     px,
                     py,
@@ -1853,141 +2121,12 @@ impl Canvas {
             2,
             blur_rad,
         );
-        // Sample coordinate offset matches global canvas coords: draw using offset blur wrapper.
         let shifted = BlurOffsetSample {
             origin_x: rx0 as f32,
             origin_y: ry0 as f32,
             blur: &local_blur,
         };
-        self.draw_liquid_glass_shifted(rect, radius, material, state, &shifted)
-    }
-
-    fn draw_liquid_glass_shifted(
-        &mut self,
-        rect: Rect,
-        radius: f32,
-        material: GlassMaterial,
-        state: GlassState,
-        blur: &BlurOffsetSample<'_>,
-    ) -> bool {
-        let params = material.params();
-        let s = self.scale;
-        let x0 = rect.x * s;
-        let y0 = rect.y * s;
-        let w = rect.w * s;
-        let h = rect.h * s;
-        if w <= 1.0 || h <= 1.0 {
-            return false;
-        }
-        if state.shadow {
-            self.draw_contact_shadow(rect, radius, 10.0, 0.26);
-        }
-        let do_refract = state.quality == GlassQuality::Full;
-        let r = (radius * s).min(w * 0.5).min(h * 0.5);
-        let cx = x0 + w * 0.5;
-        let cy = y0 + h * 0.5;
-        let hw = w * 0.5;
-        let hh = h * 0.5;
-        let bevel_px = (params.bevel * s).min(hw).min(hh).max(2.0);
-        let refract_px = if do_refract {
-            params.refract_px * s * (1.0 + 0.6 * state.press)
-        } else {
-            0.0
-        };
-        let (lx, ly) = hover_leaned_light(rect, state.touch_logical, state.hover);
-        let spec_boost = params.spec_strength * if state.hover { 1.15 } else { 1.0 };
-
-        let min_x = (x0.floor() as i32 - 1).max(0);
-        let max_x = ((x0 + w).ceil() as i32 + 1).min(self.width as i32 - 1);
-        let min_y = (y0.floor() as i32 - 1).max(0);
-        let max_y = ((y0 + h).ceil() as i32 + 1).min(self.height as i32 - 1);
-        let mut lum_sum = 0.0_f64;
-        let mut lum_samples = 0_u64;
-
-        for py in min_y..=max_y {
-            let fy = py as f32 + 0.5;
-            for px in min_x..=max_x {
-                let fx = px as f32 + 0.5;
-                let d = rounded_rect_sdf(fx, fy, cx, cy, hw, hh, r);
-                let cov = (0.5 - d / 1.5).clamp(0.0, 1.0);
-                if cov <= 0.004 {
-                    continue;
-                }
-                let in_bevel = -d < bevel_px + 2.0;
-                let (mut col, spec) = if in_bevel {
-                    let gx = rounded_rect_sdf(fx + 1.0, fy, cx, cy, hw, hh, r)
-                        - rounded_rect_sdf(fx - 1.0, fy, cx, cy, hw, hh, r);
-                    let gy = rounded_rect_sdf(fx, fy + 1.0, cx, cy, hw, hh, r)
-                        - rounded_rect_sdf(fx, fy - 1.0, cx, cy, hw, hh, r);
-                    let glen = (gx * gx + gy * gy).sqrt();
-                    let (nx, ny) = if glen > 0.0001 {
-                        (gx / glen, gy / glen)
-                    } else {
-                        (0.0, -1.0)
-                    };
-                    let slope = if do_refract {
-                        bevel_slope(d, bevel_px, 2.0)
-                    } else {
-                        0.0
-                    };
-                    let ox = -nx * slope * refract_px;
-                    let oy = -ny * slope * refract_px;
-                    let c = if do_refract && slope > 0.001 && params.dispersion > 0.001 {
-                        let disp = params.dispersion * slope;
-                        let r_c = blur.sample(fx + ox * (1.0 - disp), fy + oy * (1.0 - disp))[0];
-                        let g_c = blur.sample(fx + ox, fy + oy)[1];
-                        let b_c = blur.sample(fx + ox * (1.0 + disp), fy + oy * (1.0 + disp))[2];
-                        [r_c, g_c, b_c]
-                    } else {
-                        blur.sample(fx + ox, fy + oy)
-                    };
-                    let spec = dual_lobe_specular(
-                        d,
-                        nx,
-                        ny,
-                        lx,
-                        ly,
-                        bevel_px,
-                        params.rim_band_max * s,
-                        spec_boost,
-                        state.press,
-                        cov,
-                    );
-                    (c, spec)
-                } else {
-                    (blur.sample(fx, fy), 0.0)
-                };
-
-                col = vibrancy_saturate(col, params.sat_factor);
-                if ((px + py) & 3) == 0 {
-                    lum_sum += pixel_luminance(col) as f64;
-                    lum_samples += 1;
-                }
-                if params.adaptive_tint {
-                    col = adaptive_tint_pixel(col).0;
-                } else if matches!(material, GlassMaterial::Clear) {
-                    col = [
-                        col[0] + (1.0 - col[0]) * 0.08,
-                        col[1] + (1.0 - col[1]) * 0.08,
-                        col[2] + (1.0 - col[2]) * 0.08,
-                    ];
-                }
-                if params.dim_amount > 0.0 {
-                    let k = 1.0 - params.dim_amount;
-                    col = [col[0] * k, col[1] * k, col[2] * k];
-                }
-                if params.glass_tint.a > 0.002 {
-                    col = prominent_tint_pixel(col, params.glass_tint);
-                }
-                col = [
-                    (col[0] + spec).clamp(0.0, 1.0),
-                    (col[1] + spec).clamp(0.0, 1.0),
-                    (col[2] + spec).clamp(0.0, 1.0),
-                ];
-                self.blend_at(px, py, ColorRgba::rgba(col[0], col[1], col[2], cov));
-            }
-        }
-        lum_samples > 0 && (lum_sum / lum_samples as f64) > 0.62
+        self.draw_liquid_glass_impl(rect, radius, material, state, Some(&shifted))
     }
 
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: ColorRgba) {
@@ -2797,5 +2936,68 @@ mod tests {
         let dim = prominent_tint_pixel([0.1, 0.1, 0.1], palette::TIDE_BLUE.with_alpha(0.55));
         let bright = prominent_tint_pixel([0.8, 0.8, 0.8], palette::TIDE_BLUE.with_alpha(0.55));
         assert!(bright[2] > dim[2]);
+    }
+
+    #[test]
+    fn rounded_rect_sdf_grad_matches_numerical_gradient() {
+        let (cx, cy, hw, hh, r) = (200.0, 150.0, 120.0, 80.0, 22.0);
+        for &(px, py) in &[
+            (200.0, 72.0),  // top edge bevel
+            (318.0, 150.0), // right edge bevel
+            (84.0, 74.0),   // top-left corner arc
+            (312.0, 224.0), // bottom-right corner arc
+        ] {
+            let (d, nx, ny) = rounded_rect_sdf_grad(px, py, cx, cy, hw, hh, r);
+            let d_num = rounded_rect_sdf(px, py, cx, cy, hw, hh, r);
+            assert!((d - d_num).abs() < 1e-3, "d mismatch at ({px}, {py})");
+            let gx = rounded_rect_sdf(px + 0.5, py, cx, cy, hw, hh, r)
+                - rounded_rect_sdf(px - 0.5, py, cx, cy, hw, hh, r);
+            let gy = rounded_rect_sdf(px, py + 0.5, cx, cy, hw, hh, r)
+                - rounded_rect_sdf(px, py - 0.5, cx, cy, hw, hh, r);
+            let len = (gx * gx + gy * gy).sqrt();
+            assert!((nx - gx / len).abs() < 0.05 && (ny - gy / len).abs() < 0.05);
+        }
+    }
+
+    #[test]
+    fn optimized_glass_paths_render_valid_pixels() {
+        let mut cache = BackdropCache::new();
+        cache.ensure(1920, 1080, 1.0);
+        let mut canvas = Canvas::new(1920, 1080, 1.0);
+        canvas.from_backdrop(&cache);
+        let stage = Rect::new(314.0, 14.0, 1592.0, 1052.0);
+        let start = std::time::Instant::now();
+        canvas.draw_liquid_glass(
+            stage,
+            22.0,
+            GlassMaterial::Regular,
+            GlassState::with_shadow(GlassQuality::Full, false),
+            Some(&cache.blur),
+        );
+        let static_ms = start.elapsed().as_secs_f32() * 1000.0;
+
+        let dyn_start = std::time::Instant::now();
+        canvas.draw_liquid_merge_thumb(
+            Rect::new(20.0, 68.0, 58.0, 38.0),
+            Some(Rect::new(144.0, 68.0, 58.0, 38.0)),
+            12.0,
+            10.0,
+            GlassMaterial::Regular,
+            GlassState::nested(GlassQuality::Full, true, 0.3),
+            Some(&cache.blur),
+        );
+        canvas.draw_liquid_glass(
+            Rect::new(980.0, 520.0, 200.0, 44.0),
+            22.0,
+            GlassMaterial::Prominent(palette::TIDE_BLUE),
+            GlassState::with_shadow(GlassQuality::Full, true),
+            Some(&cache.blur),
+        );
+        let dyn_ms = dyn_start.elapsed().as_secs_f32() * 1000.0;
+        eprintln!("Bench 1080p Full: static_stage={static_ms:.2}ms, dynamic_widgets={dyn_ms:.2}ms");
+
+        let center_px = canvas.pixels[540 * 1920 + 1100];
+        assert_ne!(center_px, 0);
+        assert_ne!(center_px, cache.raw[540 * 1920 + 1100]);
     }
 }
