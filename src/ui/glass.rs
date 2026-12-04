@@ -1331,11 +1331,22 @@ impl Canvas {
         let w = width.max(1);
         let h = height.max(1);
         self.scale = scale.max(0.5);
-        if self.width != w || self.height != h {
+        if self.width != w || self.height != h || self.pixels.len() != w * h {
             self.width = w;
             self.height = h;
             self.pixels.resize(w * h, 0xFF0E_1016);
         }
+    }
+
+    pub fn from_backing(pixels: Vec<u32>, width: usize, height: usize, scale: f32) -> Self {
+        let mut canvas = Self {
+            width: 0,
+            height: 0,
+            scale: scale.max(0.5),
+            pixels,
+        };
+        canvas.ensure_size(width, height, scale);
+        canvas
     }
 
     pub fn from_backdrop(&mut self, cache: &BackdropCache) {
@@ -1363,7 +1374,9 @@ impl Canvas {
             return;
         }
         let idx = (py as usize) * self.width + (px as usize);
-        self.pixels[idx] = ColorRgba::blend_argb(self.pixels[idx], color);
+        if let Some(dst) = self.pixels.get_mut(idx) {
+            *dst = ColorRgba::blend_argb(*dst, color);
+        }
     }
 
     pub fn fill_rounded_rect_gradient(
@@ -2999,5 +3012,17 @@ mod tests {
         let center_px = canvas.pixels[540 * 1920 + 1100];
         assert_ne!(center_px, 0);
         assert_ne!(center_px, cache.raw[540 * 1920 + 1100]);
+
+        // Regression test: empty backing buffer reused with matching width/height must still allocate.
+        let mut reused = Canvas::from_backing(Vec::new(), cache.width, cache.height, 1.0);
+        reused.from_backdrop(&cache);
+        reused.draw_liquid_glass(
+            stage,
+            22.0,
+            GlassMaterial::Regular,
+            GlassState::with_shadow(GlassQuality::Full, false),
+            Some(&cache.blur),
+        );
+        assert_eq!(reused.pixels.len(), 1920 * 1080);
     }
 }

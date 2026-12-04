@@ -133,12 +133,12 @@ impl StaticPanelCache {
         self.quality = quality;
         self.compact = compact;
 
-        let mut canvas = Canvas {
-            width: backdrop.width,
-            height: backdrop.height,
+        let mut canvas = Canvas::from_backing(
+            std::mem::take(&mut self.pixels),
+            backdrop.width,
+            backdrop.height,
             scale,
-            pixels: std::mem::take(&mut self.pixels),
-        };
+        );
         canvas.from_backdrop(backdrop);
         let base_state = GlassState::with_shadow(quality, false);
         canvas.draw_liquid_glass(
@@ -1402,13 +1402,7 @@ impl LauncherApp {
             stage_rect,
         );
 
-        let mut canvas = Canvas {
-            width: w,
-            height: h,
-            scale,
-            pixels: std::mem::take(&mut self.frame_pixels),
-        };
-        canvas.ensure_size(w, h, scale);
+        let mut canvas = Canvas::from_backing(std::mem::take(&mut self.frame_pixels), w, h, scale);
         if self.panel_cache.pixels.len() == canvas.pixels.len() {
             canvas.pixels.copy_from_slice(&self.panel_cache.pixels);
         } else {
