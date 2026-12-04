@@ -2,7 +2,7 @@
 
 Native iPhone screen mirroring for **macOS** and **Linux (Wayland & X11)**, written in Rust.
 
-- Version: **1.0.0**
+- Version: **1.0.1**
 - Hosts:
   - **macOS 12 Monterey** or newer (tested up to macOS 26 Tahoe, `x86_64`)
   - **Linux (`x86_64`, glibc >= 2.35)** — officially supported for general desktop users on both **Wayland** (GNOME, KDE Plasma, Hyprland, Sway) and **X11** (XFCE, i3, Cinnamon, MATE) across Ubuntu 22.04+, Pop!_OS 22.04/24.04+, Debian 12+, Linux Mint 21+, Fedora, Arch/CachyOS, and openSUSE via runtime dynamic loading (PipeWire / PulseAudio / ALSA audio)
@@ -82,7 +82,7 @@ Native iPhone screen mirroring for **macOS** and **Linux (Wayland & X11)**, writ
 ## Installation (macOS)
 
 1. Open the [Releases](https://github.com/arifianilhamnrr/iphone-mirror/releases) page.
-2. Download `iPhone-Mirror-v1.0.0-macOS-x86_64.dmg`.
+2. Download `iPhone-Mirror-v1.0.1-macOS-x86_64.dmg`.
 3. Open the DMG.
 4. Drag **iPhone Mirror.app** into **Applications**.
 5. Eject the DMG.
@@ -106,27 +106,27 @@ Linux support is intended for general desktop users. Release binaries are built 
 ### Option A: `.deb` (Ubuntu / Pop!_OS / Debian / Linux Mint)
 
 ```bash
-sudo apt install ./iphone-mirror_1.0.0_amd64.deb
+sudo apt install ./iphone-mirror_1.0.1_amd64.deb
 ```
 
 ### Option B: Portable `.AppImage` (Any Distro)
 
 ```bash
-chmod +x iPhone-Mirror-v1.0.0-x86_64.AppImage
-./iPhone-Mirror-v1.0.0-x86_64.AppImage
+chmod +x iPhone-Mirror-v1.0.1-x86_64.AppImage
+./iPhone-Mirror-v1.0.1-x86_64.AppImage
 ```
 
 ### Option C: `.rpm` (Fedora / RHEL / openSUSE)
 
 ```bash
-sudo dnf install ./iphone-mirror-1.0.0-1.x86_64.rpm
+sudo dnf install ./iphone-mirror-1.0.1-1.x86_64.rpm
 ```
 
 ### Option D: Universal `.tar.gz` Archive (`install.sh`)
 
 ```bash
-tar -xzf iPhone-Mirror-v1.0.0-linux-x86_64.tar.gz
-cd iPhone-Mirror-v1.0.0-linux-x86_64
+tar -xzf iPhone-Mirror-v1.0.1-linux-x86_64.tar.gz
+cd iPhone-Mirror-v1.0.1-linux-x86_64
 ./install.sh
 ```
 
@@ -421,8 +421,8 @@ make package
 Generated artifacts:
 
 ```text
-dist/iPhone-Mirror-v1.0.0-macOS-x86_64.dmg
-dist/iPhone-Mirror-v1.0.0-macOS-x86_64.zip
+dist/iPhone-Mirror-v1.0.1-macOS-x86_64.dmg
+dist/iPhone-Mirror-v1.0.1-macOS-x86_64.zip
 dist/SHA256SUMS.txt
 ```
 

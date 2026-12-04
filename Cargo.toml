@@ -1,6 +1,6 @@
 [package]
 name = "iphone-mirror-rs"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 rust-version = "1.85"
 description = "Native zero-copy 60fps iPhone screen mirroring & HID touch control for macOS/Hackintosh"

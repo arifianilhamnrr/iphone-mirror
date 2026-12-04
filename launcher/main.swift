@@ -4,7 +4,7 @@ import Network
 import SwiftUI
 
 private enum AppInfo {
-    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.1"
     static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
     static let buildNumber = Int(build) ?? 1
     static let isBeta = buildNumber > 1 || version.lowercased().contains("beta")
