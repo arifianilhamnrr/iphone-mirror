@@ -1517,6 +1517,15 @@ struct DeviceRow: View {
                 Color.clear
             }
         }
+        .overlay(alignment: .leading) {
+            // Accent rail marks the active mirror target at a glance.
+            if selected {
+                Capsule()
+                    .fill(LiquidPalette.tideBlue)
+                    .frame(width: 3, height: 28)
+                    .padding(.leading, 5)
+            }
+        }
         .contentShape(Rectangle())
     }
 }
@@ -1629,7 +1638,7 @@ struct ContentView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(LiquidPalette.frost)
                     Text("iPhone Mirror")
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 15, weight: .bold))
                         .foregroundColor(LiquidPalette.frost)
                     Spacer()
                     Button {
@@ -1736,18 +1745,35 @@ struct ContentView: View {
                     }
                     .padding(.top, 6)
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 2) {
-                            ForEach(Array(model.filteredDevices.enumerated()), id: \.element.id) { index, device in
-                                let isSel = model.selected?.id == device.id
-                                VStack(spacing: 0) {
-                                    DeviceRow(device: device, selected: isSel)
-                                        .onTapGesture { model.selectedID = device.id }
-                                    if !isSel && index + 1 < model.filteredDevices.count {
-                                        Rectangle()
-                                            .fill(Color.white.opacity(0.08))
-                                            .frame(height: 1)
-                                            .padding(.horizontal, 12)
+                    VStack(alignment: .leading, spacing: 8) {
+                        // Section header groups the device list and shows the live count.
+                        HStack {
+                            Text("DEVICES")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(LiquidPalette.haze)
+                            Spacer()
+                            Text("\(model.filteredDevices.count)")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(LiquidPalette.mist)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.white.opacity(0.07), in: Capsule())
+                        }
+                        .padding(.horizontal, 2)
+
+                        ScrollView {
+                            LazyVStack(spacing: 2) {
+                                ForEach(Array(model.filteredDevices.enumerated()), id: \.element.id) { index, device in
+                                    let isSel = model.selected?.id == device.id
+                                    VStack(spacing: 0) {
+                                        DeviceRow(device: device, selected: isSel)
+                                            .onTapGesture { model.selectedID = device.id }
+                                        if !isSel && index + 1 < model.filteredDevices.count {
+                                            Rectangle()
+                                                .fill(Color.white.opacity(0.08))
+                                                .frame(height: 1)
+                                                .padding(.horizontal, 12)
+                                        }
                                     }
                                 }
                             }
