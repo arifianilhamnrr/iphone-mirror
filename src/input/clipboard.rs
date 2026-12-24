@@ -172,6 +172,13 @@ impl SystemClipboard {
         {
             linux_write_bytes("text/plain", text.as_bytes())?;
             self.last_text = Some(text.to_string());
+            // Keep the watcher's shared snapshot in step with what we just
+            // wrote. Otherwise its last poll (the old clipboard value) is seen
+            // as a fresh change by `changed_content` and echoed straight back
+            // to the iPhone, clobbering the text we just received from it.
+            if let Ok(mut guard) = self.latest_text.lock() {
+                *guard = Some(text.to_string());
+            }
             Ok(())
         }
     }

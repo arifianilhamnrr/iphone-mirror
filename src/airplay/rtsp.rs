@@ -141,8 +141,10 @@ impl RtspServer {
         info!(port = self.port, "AirPlay RTSP server listening");
         loop {
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    // A send error means the sender was dropped; treat that as a
+                    // shutdown too so the loop cannot spin on a closed channel.
+                    if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
@@ -210,15 +212,48 @@ struct RtspRequest {
     body: Vec<u8>,
 }
 
+/// Largest request/header line accepted before the peer is dropped. RTSP lines
+/// are short; without this cap a client that never sends a newline can grow the
+/// read buffer until the receiver runs out of memory.
+const MAX_LINE_BYTES: usize = 8 * 1024;
+/// Upper bound on header lines per request.
+const MAX_HEADERS: usize = 64;
+
+/// Read one `\n`-terminated line into `out`, bailing if it exceeds
+/// `MAX_LINE_BYTES` without a terminator. Returns the number of bytes read.
+async fn read_line_limited(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
+    let start = out.len();
+    let n = reader
+        .take(MAX_LINE_BYTES as u64)
+        .read_until(b'\n', out)
+        .await?;
+    if n == MAX_LINE_BYTES && !out.ends_with(b"\n") {
+        anyhow::bail!("RTSP line exceeds {MAX_LINE_BYTES} bytes");
+    }
+    debug_assert_eq!(out.len() - start, n);
+    Ok(n)
+}
+
+fn trim_crlf(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && (bytes[end - 1] == b'\r' || bytes[end - 1] == b'\n') {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
 async fn read_rtsp_request(
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
 ) -> Result<Option<RtspRequest>> {
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
+    let mut request_line = Vec::new();
+    let n = read_line_limited(reader, &mut request_line).await?;
     if n == 0 {
         return Ok(None);
     }
-    let line = request_line.trim_end_matches(&['\r', '\n'][..]);
+    let line = String::from_utf8_lossy(trim_crlf(&request_line));
     if line.is_empty() {
         return Ok(None);
     }
@@ -229,12 +264,15 @@ async fn read_rtsp_request(
 
     let mut headers = HashMap::new();
     loop {
-        let mut hline = String::new();
-        let hn = reader.read_line(&mut hline).await?;
+        if headers.len() >= MAX_HEADERS {
+            anyhow::bail!("RTSP request carries more than {MAX_HEADERS} headers");
+        }
+        let mut hline = Vec::new();
+        let hn = read_line_limited(reader, &mut hline).await?;
         if hn == 0 {
             break;
         }
-        let trimmed = hline.trim_end_matches(&['\r', '\n'][..]);
+        let trimmed = String::from_utf8_lossy(trim_crlf(&hline)).into_owned();
         if trimmed.is_empty() {
             break;
         }
@@ -277,21 +315,21 @@ async fn handle_rtsp_connection(
     let mut state = SessionState::new();
     info!(%addr, "AirPlay RTSP client connected");
 
-    loop {
+    // Drive the request loop to completion, then always tear down the media
+    // streams. Returning early on an I/O error used to leak the NTP timing task
+    // (its shutdown sender stayed un-signalled), which then spun at 100% CPU.
+    let outcome: Result<()> = loop {
         let req = tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    state.shutdown_streams();
-                    return Ok(());
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break Ok(());
                 }
                 continue;
             }
-            res = read_rtsp_request(&mut reader) => match res? {
-                Some(r) => r,
-                None => {
-                    state.shutdown_streams();
-                    return Ok(());
-                }
+            res = read_rtsp_request(&mut reader) => match res {
+                Ok(Some(r)) => r,
+                Ok(None) => break Ok(()),
+                Err(err) => break Err(err),
             }
         };
 
@@ -318,12 +356,21 @@ async fn handle_rtsp_connection(
         }
         header_bytes.push_str("\r\n");
 
-        write_half.write_all(header_bytes.as_bytes()).await?;
-        if !response.body.is_empty() {
-            write_half.write_all(&response.body).await?;
+        if let Err(err) = write_half.write_all(header_bytes.as_bytes()).await {
+            break Err(err.into());
         }
-        write_half.flush().await?;
-    }
+        if !response.body.is_empty() {
+            if let Err(err) = write_half.write_all(&response.body).await {
+                break Err(err.into());
+            }
+        }
+        if let Err(err) = write_half.flush().await {
+            break Err(err.into());
+        }
+    };
+
+    state.shutdown_streams();
+    outcome
 }
 
 struct RtspResponse {
@@ -711,8 +758,8 @@ async fn spawn_ntp_client(
                         let _ = sock.send_to(&req, target).await;
                     }
                 }
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
@@ -838,15 +885,36 @@ pub fn build_info_plist_with_display(
 mod tests {
     use super::*;
 
+    async fn connected_reader(raw: Vec<u8>) -> BufReader<tokio::net::tcp::OwnedReadHalf> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(&raw).await.unwrap();
+            // Hold the connection open so EOF does not race the parse.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = client;
+        });
+        let (server, _) = listener.accept().await.unwrap();
+        let (read_half, write_half) = server.into_split();
+        // Reads work regardless of our send half; closing it is fine.
+        drop(write_half);
+        BufReader::new(read_half)
+    }
+
     #[tokio::test]
     async fn parses_rtsp_request_with_binary_body() {
         let raw = b"POST /fp-setup RTSP/1.0\r\nCSeq: 3\r\nContent-Length: 4\r\n\r\nFPLY";
-        let (mut client, server) = tokio::io::duplex(256);
-        tokio::spawn(async move {
-            client.write_all(raw).await.unwrap();
-        });
-        // Reuse line/header parsing logic directly on Cursor via TcpListener loopback test
-        let _ = server;
+        let mut reader = connected_reader(raw.to_vec()).await;
+        let req = read_rtsp_request(&mut reader)
+            .await
+            .unwrap()
+            .expect("a complete request");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/fp-setup");
+        assert_eq!(req.headers.get("cseq").map(String::as_str), Some("3"));
+        assert_eq!(req.body, b"FPLY");
+
         let info = build_info_plist("iPhone Mirror", "4A:11:22:33:44:55", &[0x55u8; 32]);
         let parsed = Value::from_reader(Cursor::new(info)).unwrap();
         let dict = parsed.as_dictionary().unwrap();
@@ -887,6 +955,15 @@ mod tests {
             disp.get("maxFPS").and_then(|v| v.as_unsigned_integer()),
             Some(30)
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_request_line_without_a_newline() {
+        // A client that never sends a line terminator must not be able to grow
+        // the receive buffer without bound; the parser bails past the cap.
+        let raw = vec![b'A'; MAX_LINE_BYTES + 16];
+        let mut reader = connected_reader(raw).await;
+        assert!(read_rtsp_request(&mut reader).await.is_err());
     }
 
     #[test]

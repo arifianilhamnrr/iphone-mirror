@@ -222,6 +222,7 @@ async fn load_or_create_pairing_file() -> Result<RpPairingFile> {
             let file = try_import_pymobiledevice3_pairing()
                 .unwrap_or_else(|| RpPairingFile::generate(SENDING_HOST));
             file.write_to_file(&path).await?;
+            crate::fsutil::restrict_to_owner(&path);
             info!(path = %path.display(), "Saved RemotePairing identity");
             Ok(file)
         }
@@ -262,6 +263,7 @@ pub async fn pair_via_usb(provider: &dyn IdeviceProvider) -> Result<()> {
         tokio::fs::create_dir_all(parent).await?;
     }
     file.write_to_file(&path).await?;
+    crate::fsutil::restrict_to_owner(&path);
     info!(path = %path.display(), "Saved RemotePairing file");
     Ok(())
 }
@@ -320,6 +322,7 @@ pub async fn connect(device: &WifiDevice) -> Result<(AdapterHandle, RsdHandshake
     file.write_to_file(&path)
         .await
         .context("Could not persist the RemotePairing file")?;
+    crate::fsutil::restrict_to_owner(&path);
 
     let tunnel_port = pairing.create_tcp_listener().await?;
     let tunnel_addr = format!("{}:{}", device.host, tunnel_port);

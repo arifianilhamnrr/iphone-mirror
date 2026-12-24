@@ -1,12 +1,17 @@
 APP_NAME := iPhone Mirror.app
 APP := dist/$(APP_NAME)
 HELPER := $(APP)/Contents/Helpers/iPhone Mirror Stream.app
-TARGET := target/release/iphone-mirror
+# Optional cross-compile: set RUST_TARGET (e.g. x86_64-apple-darwin) and a
+# matching ARCH to build the x86_64 release on an Apple Silicon CI runner.
+# Both default to the host, so a plain `make` behaves exactly as before.
+RUST_TARGET ?=
+CARGO_TARGET_FLAG := $(if $(RUST_TARGET),--target $(RUST_TARGET),)
+TARGET := target/$(if $(RUST_TARGET),$(RUST_TARGET)/,)release/iphone-mirror
 LAUNCHER := build/iphone-mirror-launcher
 ICON := resources/AppIcon.icns
 VERSION := $(shell /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
 BUILD := $(shell /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)
-ARCH := $(shell uname -m)
+ARCH ?= $(shell uname -m)
 MACOSX_DEPLOYMENT_TARGET := 12.0
 export MACOSX_DEPLOYMENT_TARGET
 SIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/ {print $$2; exit}')
@@ -29,7 +34,7 @@ reset-build:
 	@echo "Reset CFBundleVersion to 1"
 
 build:
-	cargo build --release --locked
+	cargo build --release --locked $(CARGO_TARGET_FLAG)
 	mkdir -p build/swift-cache
 	xcrun swiftc -O -parse-as-library -module-cache-path build/swift-cache -target $(ARCH)-apple-macosx$(MACOSX_DEPLOYMENT_TARGET) launcher/*.swift -framework AppKit -framework SwiftUI -framework Network -framework UserNotifications -framework CoreBluetooth -o "$(LAUNCHER)"
 
@@ -40,6 +45,7 @@ bundle: build
 	@echo "Bundling $(APP)..."
 	# Keep the built .app in dist/ from being indexed by Spotlight/LaunchServices;
 	# otherwise Launchpad shows a duplicate next to the installed /Applications copy.
+	@mkdir -p dist
 	@touch dist/.metadata_never_index
 	rm -rf "$(APP)"
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources" "$(HELPER)/Contents/MacOS" "$(HELPER)/Contents/Resources"

@@ -1,4 +1,6 @@
 // language: Rust, file: src/lib.rs, target: macOS 14+/15+ (Hackintosh / Mac)
+pub mod fsutil;
+
 pub mod airplay;
 pub mod android;
 pub mod audio;

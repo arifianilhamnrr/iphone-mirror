@@ -1296,7 +1296,9 @@ fn save_settings(settings: &AppSettings) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(settings)?)?;
+    std::fs::write(&path, serde_json::to_vec_pretty(settings)?)?;
+    // The settings file stores the notification relay bearer token.
+    iphone_mirror_rs::fsutil::restrict_to_owner(&path);
     Ok(())
 }
 
@@ -2998,7 +3000,15 @@ async fn run_mirror() -> Result<()> {
                         if RtpPacket::is_rtcp(&packet) {
                             continue;
                         }
-                        let packet = RtpPacket::parse(&packet)?;
+                        // A single malformed datagram must not tear down the whole
+                        // session; drop it and keep going, like the video path.
+                        let packet = match RtpPacket::parse(&packet) {
+                            Ok(packet) => packet,
+                            Err(error) => {
+                                debug!(%error, "Dropped malformed audio RTP packet");
+                                continue;
+                            }
+                        };
                         if packet.payload_type != 101 || packet.payload.is_empty() {
                             continue;
                         }
