@@ -101,7 +101,9 @@ impl ServerIdentity {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(&path, signing_key.to_bytes());
+            if std::fs::write(&path, signing_key.to_bytes()).is_ok() {
+                crate::fsutil::restrict_to_owner(&path);
+            }
             return Self { signing_key };
         }
         let signing_key = SigningKey::generate(&mut OsRng);

@@ -5,17 +5,16 @@
 //!
 //! No allocation, locking, or logging happens on the consume path.
 
-use std::{
-    cell::UnsafeCell,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicI16, AtomicU64, Ordering};
 
 /// One stereo frame is two interleaved i16 samples.
 pub const CHANNELS: usize = 2;
 
 pub struct PcmRing {
-    /// Fixed storage, allocated once before playback starts.
-    samples: Box<[UnsafeCell<i16>]>,
+    /// Fixed storage, allocated once before playback starts. Each slot is an
+    /// atomic so that an eviction on the producer side and a concurrent read on
+    /// the callback side can never be a data race on the same cell.
+    samples: Box<[AtomicI16]>,
     capacity: u64,
     /// Monotonic sample counters. Avoids ambiguity between empty and full.
     write_pos: AtomicU64,
@@ -27,18 +26,13 @@ pub struct PcmRing {
     silence_frames: AtomicU64,
 }
 
-// The ring is deliberately shared between the decode task and the audio
-// callback. Access is coordinated by the acquire/release cursor operations.
-unsafe impl Send for PcmRing {}
-unsafe impl Sync for PcmRing {}
-
 impl PcmRing {
     /// `capacity_frames` stereo frames (each 10 ms at 48 kHz is 480 frames).
     pub fn new(capacity_frames: usize) -> Self {
         let capacity_samples = capacity_frames * CHANNELS;
         let mut samples = Vec::with_capacity(capacity_samples);
         for _ in 0..capacity_samples {
-            samples.push(UnsafeCell::new(0_i16));
+            samples.push(AtomicI16::new(0));
         }
         Self {
             samples: samples.into_boxed_slice(),
@@ -90,8 +84,7 @@ impl PcmRing {
         let base = write;
         for (i, sample) in pcm[..len].iter().enumerate() {
             let index = ((base + i as u64) % self.capacity) as usize;
-            // SAFETY: producer owns the region between read_pos and write_pos.
-            unsafe { *self.samples[index].get() = *sample };
+            self.samples[index].store(*sample, Ordering::Relaxed);
         }
         write += len as u64;
         self.write_pos.store(write, Ordering::Release);
@@ -112,8 +105,7 @@ impl PcmRing {
 
         for (i, slot) in out[..copy].iter_mut().enumerate() {
             let index = ((read + i as u64) % self.capacity) as usize;
-            // SAFETY: consumer owns the region between read_pos and write_pos.
-            *slot = unsafe { *self.samples[index].get() };
+            *slot = self.samples[index].load(Ordering::Relaxed);
         }
         for slot in out[copy..out_len].iter_mut() {
             *slot = 0;

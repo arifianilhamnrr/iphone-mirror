@@ -232,7 +232,10 @@ fn save_launcher_settings(settings: &LauncherSettings) {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(bytes) = serde_json::to_vec_pretty(settings) {
-            let _ = fs::write(path, bytes);
+            if fs::write(&path, bytes).is_ok() {
+                // Stores the notification relay bearer token.
+                crate::fsutil::restrict_to_owner(&path);
+            }
         }
     }
 }
@@ -1649,7 +1652,7 @@ impl LauncherApp {
             "iPhone Mirror",
             ix + 21.0,
             y + 4.0,
-            14.0,
+            15.0,
             true,
             palette::FROST,
         );
@@ -1760,16 +1763,41 @@ impl LauncherApp {
                 );
             }
         } else {
+            // Section header groups the device list and shows the live count.
+            c.draw_text(
+                &mut self.fonts,
+                "DEVICES",
+                ix + 2.0,
+                y,
+                9.5,
+                true,
+                palette::HAZE,
+            );
+            let count = filtered.len().to_string();
+            let chip_w = (self.fonts.measure_text(&count, 9.5, true) + 14.0).max(20.0);
+            let chip = Rect::new(ix + iw - chip_w, y - 3.0, chip_w, 15.0);
+            c.fill_rounded_rect(chip, 7.0, ColorRgba::white(0.07));
+            c.draw_text_centered(
+                &mut self.fonts,
+                &count,
+                chip.x + chip.w * 0.5,
+                y,
+                9.5,
+                true,
+                palette::MIST,
+            );
+            let list_top = y + 22.0;
+
             let row_h = 54.0;
             let row_gap = 6.0;
             let total_h = filtered.len() as f32 * (row_h + row_gap) - row_gap;
-            let avail_h = (list_bottom - y).max(row_h);
+            let avail_h = (list_bottom - list_top).max(row_h);
             let max_scroll = (total_h - avail_h).max(0.0);
             self.device_scroll = self.device_scroll.clamp(0.0, max_scroll);
 
-            let mut ry = y - self.device_scroll;
+            let mut ry = list_top - self.device_scroll;
             for (idx, dev) in filtered.iter().enumerate() {
-                if ry + row_h >= y - 2.0 && ry <= list_bottom {
+                if ry + row_h >= list_top - 2.0 && ry <= list_bottom {
                     let row_rect = Rect::new(ix, ry, iw, row_h);
                     let is_sel = selected.as_ref().is_some_and(|s| s.id() == dev.id());
                     let action = HitAction::SelectDevice(dev.id());
@@ -1782,6 +1810,10 @@ impl LauncherApp {
                             self.glass_state(Some(&action), quality, false),
                             Some(blur),
                         );
+                        // Accent rail marks the active mirror target at a glance.
+                        let rail =
+                            Rect::new(row_rect.x + 5.0, row_rect.y + 13.0, 3.0, row_h - 26.0);
+                        c.fill_rounded_rect(rail, 2.0, palette::TIDE_BLUE);
                     } else {
                         if is_hover {
                             c.fill_rounded_rect(row_rect, 12.0, ColorRgba::white(0.05));

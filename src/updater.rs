@@ -359,6 +359,38 @@ mod linux_install {
         }
     }
 
+    /// Create an exclusively owned staging directory with `0700` permissions.
+    ///
+    /// The name is randomized and the directory is created with `mkdir(2)`
+    /// semantics (fails if it already exists), so another local user cannot
+    /// pre-create a world-writable directory at a predictable path and swap the
+    /// verified download for their own payload between verification and install.
+    fn create_private_staging_dir() -> Result<PathBuf> {
+        use std::fs::DirBuilder;
+        use std::os::unix::fs::DirBuilderExt;
+
+        let base = env::temp_dir();
+        for _ in 0..16 {
+            let token: u128 =
+                (u128::from(std::process::id()) << 64) | u128::from(rand::random::<u64>());
+            let candidate = base.join(format!("iphone-mirror-update-{token:032x}"));
+            match DirBuilder::new()
+                .recursive(false)
+                .mode(0o700)
+                .create(&candidate)
+            {
+                Ok(()) => return Ok(candidate),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("Failed to create staging directory {}", candidate.display())
+                    })
+                }
+            }
+        }
+        bail!("Could not create a private update staging directory after several attempts")
+    }
+
     fn is_owned_by_dpkg(path: &Path) -> bool {
         std::process::Command::new("dpkg")
             .arg("-S")
@@ -568,13 +600,7 @@ mod linux_install {
         let (main_asset, checksum_asset) =
             select_linux_assets(&update.assets, &target, env::consts::ARCH)?;
 
-        let staging_dir = TempDirGuard(
-            env::temp_dir().join(format!("iphone-mirror-update-{}", std::process::id())),
-        );
-        if staging_dir.0.exists() {
-            let _ = fs::remove_dir_all(&staging_dir.0);
-        }
-        fs::create_dir_all(&staging_dir.0)?;
+        let staging_dir = TempDirGuard(create_private_staging_dir()?);
 
         on_progress(&format!("Downloading v{}…", update.version));
         let downloaded_asset = staging_dir.0.join(&main_asset.name);
