@@ -22,6 +22,8 @@ jobs:
     # Xcode frameworks the Linux container lacks). Cross-compiles to x86_64 to
     # match the project's Hackintosh/Intel release target on an arm64 runner.
     runs-on: macos-15
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -39,3 +41,13 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
+      # On a tag push, attach the macOS build to the GitHub Release alongside the
+      # Linux assets produced by the Linux workflow.
+      - name: Attach macOS assets to the GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/iPhone-Mirror-v*-macOS-x86_64.dmg
+            dist/iPhone-Mirror-v*-macOS-x86_64.zip
+            dist/SHA256SUMS.txt
